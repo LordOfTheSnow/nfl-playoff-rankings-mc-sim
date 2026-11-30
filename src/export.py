@@ -489,7 +489,40 @@ def _seed_tint(pct: float) -> tuple[str, bool]:
     return "oklch(34% 0.10 30)", True
 
 
-def _playoff_probability_bar(pct: float) -> str:
+def format_playoff_pct(pct: float, cp_status: str | None) -> str:
+    """Mirrors frontend App.formatPlayoffPct: a simulated 0.0%/100.0% only
+    means "never/always in the sampled trials", so unless the CP solver has
+    proven the team eliminated/clinched it renders as "<0.1%"/">99.9%"."""
+    text = f"{float(pct or 0):.1f}"
+    if text == "100.0" and cp_status != "clinched":
+        return "&gt;99.9%"
+    if text == "0.0" and cp_status != "eliminated":
+        return "&lt;0.1%"
+    return text + "%"
+
+
+def _wc_cp_status(t: dict[str, Any]) -> str | None:
+    """CP status of a POST /api/wildcard team entry, from its flags."""
+    if t.get("clinched"):
+        return "clinched"
+    if t.get("eliminated"):
+        return "eliminated"
+    return None
+
+
+def cp_status_from_wildcard(wildcard_simulated: dict[str, Any] | None) -> dict[str, str | None]:
+    """Team → CP status, from a Simulated POST /api/wildcard payload (which
+    carries clinched/eliminated flags for all 32 teams). Empty if absent."""
+    if not wildcard_simulated:
+        return {}
+    return {
+        t["team"]: _wc_cp_status(t)
+        for teams in wildcard_simulated.get("conferences", {}).values()
+        for t in teams
+    }
+
+
+def _playoff_probability_bar(pct: float, cp_status: str | None = None) -> str:
     if pct >= 99.95:
         color = "var(--mdn-accent-500)"
     elif pct <= 0.05:
@@ -501,7 +534,7 @@ def _playoff_probability_bar(pct: float) -> str:
         '<div style="display:flex;align-items:center;gap:8px">'
         '<div style="flex:1;height:6px;background:var(--mdn-neutral-200);position:relative">'
         f'<div style="position:absolute;inset:0 auto 0 0;width:{pct}%;background:{color}"></div></div>'
-        f'<span style="font-size:12px;width:44px;text-align:right;flex:none;opacity:{opacity}">{pct:.1f}%</span>'
+        f'<span style="font-size:12px;width:44px;text-align:right;flex:none;white-space:nowrap;opacity:{opacity}">{format_playoff_pct(pct, cp_status)}</span>'
         "</div>"
     )
 
@@ -623,7 +656,12 @@ def render_simulation_content(
     team_link: TeamLink,
     logo: LogoRenderer,
     wildcard_simulated: dict[str, Any] | None = None,
+    cp_status: dict[str, str | None] | None = None,
 ) -> str:
+    """cp_status (team → CP solver status) decides whether 0%/100% render
+    as proven; defaults to the flags carried by wildcard_simulated."""
+    if cp_status is None:
+        cp_status = cp_status_from_wildcard(wildcard_simulated)
     parts: list[str] = [_data_confidence_line(sim_result)]
 
     by_conference: dict[str, list[dict[str, Any]]] = {"AFC": [], "NFC": []}
@@ -643,7 +681,7 @@ def render_simulation_content(
                 f'<td class="mdn-tm"><div class="mdn-team-cell">{_team_ref(t["team"], team_link, logo)}</div></td>'
                 f'<td class="mdn-num">{escape(t.get("record", "0-0-0"))}</td>'
                 f'<td>{escape(t.get("division", ""))}</td>'
-                f'<td>{_playoff_probability_bar(t["playoff_probability"])}</td>'
+                f'<td>{_playoff_probability_bar(t["playoff_probability"], cp_status.get(t["team"]))}</td>'
                 f'<td class="mdn-num">{t["strength_rating"]:.3f}</td>'
                 "</tr>"
             )
@@ -819,7 +857,7 @@ def _wc_hunt_panel(hunt: list[dict[str, Any]], source: str, team_link: TeamLink,
                 pct = t.get("playoff_pct", 0.0)
                 right = (
                     '<div class="mdn-wc-stats"><div class="mdn-wc-stat">'
-                    f'<div class="mdn-wc-stat-val">{pct:.1f}%</div>'
+                    f'<div class="mdn-wc-stat-val">{format_playoff_pct(pct, _wc_cp_status(t))}</div>'
                     '<div class="mdn-wc-stat-lbl">Playoff %</div></div></div>'
                 )
             else:
@@ -835,11 +873,10 @@ def _wc_conference(
     by_seed = {t["seed"]: t for t in teams}
     bye = by_seed.get(1)
     matchups = [(2, 7), (3, 6), (4, 5)]
-    hunt = [
-        t for t in teams
-        if t["seed"] >= 8
-        and ((t.get("playoff_pct") or 0) > 0 if source == "simulated" else not t.get("eliminated"))
-    ]
+    # Both sources list every team not mathematically eliminated (CP solver),
+    # like frontend/js/wildcard.js -- a 0.0% simulated probability alone
+    # doesn't rule a team out.
+    hunt = [t for t in teams if t["seed"] >= 8 and not t.get("eliminated")]
 
     parts = [_conf_head(conference, logo)]
     if bye:
@@ -893,6 +930,7 @@ def render_team_page_content(
     status: dict[str, Any] | None = None,
     cutoff_week: int | None = None,
     sim_result: dict[str, Any] | None = None,
+    cp_status: str | None = None,
 ) -> str:
     conf = get_team_conference(team_name) or ""
     division = get_team_division(team_name)
@@ -933,7 +971,7 @@ def render_team_page_content(
         body.append(
             '<div class="mdn-card" style="margin-bottom:20px">'
             '<div class="mdn-card-kicker">Simulation</div>'
-            f'<div class="mdn-card-title" style="font-size:16px">Playoff probability: {sim_row["playoff_probability"]}%</div>'
+            f'<div class="mdn-card-title" style="font-size:16px">Playoff probability: {format_playoff_pct(sim_row["playoff_probability"], cp_status)}</div>'
             '<table class="mdn-led-table" style="margin-top:14px"><thead><tr>'
             + "".join(f'<th class="mdn-num">Seed {n}</th>' for n in range(1, 8))
             + f"</tr></thead><tbody><tr>{seed_cells}</tr></tbody></table></div>"
@@ -1090,6 +1128,7 @@ def build_bundle_zip(
     ZIP's top level, so extracting doesn't scatter files loose."""
     exported_at = exported_at or datetime.now().astimezone()
     sim_by_team = {t["team"]: t for t in sim_result["team_results"]} if sim_result else {}
+    cp_status_by_team = cp_status_from_wildcard(wildcard_simulated)
     standings_by_team = {
         t["team"]: t
         for conf in conferences.values()
@@ -1160,7 +1199,10 @@ def build_bundle_zip(
                     "Simulations",
                     _BACK_TO_INDEX_LINK
                     + _export_header("Simulations", "", status, cutoff_week, sim_result)
-                    + render_simulation_content(sim_result, bundle_team_link, logo),
+                    + render_simulation_content(
+                        sim_result, bundle_team_link, logo,
+                        cp_status=cp_status_by_team,
+                    ),
                     logo=logo, brand_href="index.html", css_href="styles.css", exported_at=exported_at,
                 ),
             )
@@ -1194,6 +1236,7 @@ def build_bundle_zip(
                 status=status,
                 cutoff_week=cutoff_week,
                 sim_result=sim_result,
+                cp_status=cp_status_by_team.get(team),
             )
             write(
                 f"team-{_slug(team)}.html",

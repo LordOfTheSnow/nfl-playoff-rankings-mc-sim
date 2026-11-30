@@ -186,11 +186,17 @@ def build_simulated_conference(
     team_results: list[dict[str, Any]],
     conference: str,
     games: list[Game],
+    cp_status: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Full 1-16 Simulated-mode team list for one conference: the 7 modal
     seeds from assign_modal_seeds, then everyone else ordered by their own
     playoff_probability descending.
+
+    cp_status (team → CP solver status) adds the mathematical
+    `clinched`/`eliminated` flags, so a 0%/100% simulated probability can be
+    told apart from a proven elimination/clinch. Missing teams get False.
     """
+    cp_status = cp_status or {}
     modal_seeds = assign_modal_seeds(team_results, conference)
     conf_teams = [t for t in team_results if t.get("conference") == conference]
 
@@ -219,5 +225,7 @@ def build_simulated_conference(
             "last5": last5,
             "streak": _streak_dict(streak),
             "playoff_pct": float(t.get("playoff_probability", 0.0) or 0.0),
+            "clinched": cp_status.get(t["team"]) == "clinched",
+            "eliminated": cp_status.get(t["team"]) == "eliminated",
         })
     return result

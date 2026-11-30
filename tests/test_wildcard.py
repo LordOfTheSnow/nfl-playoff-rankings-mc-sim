@@ -269,3 +269,32 @@ def test_build_simulated_conference_seeds_are_1_to_16() -> None:
     assert len(result) == 16
     assert sorted(t["seed"] for t in result) == list(range(1, 17))
     assert all("playoff_pct" in t for t in result)
+
+
+def test_build_simulated_conference_carries_cp_status() -> None:
+    afc_teams = [
+        "Bills", "Dolphins", "Patriots", "Jets", "Ravens", "Bengals", "Browns",
+        "Steelers", "Texans", "Colts", "Jaguars", "Titans", "Chiefs", "Broncos",
+        "Chargers", "Raiders",
+    ]
+    team_results = [
+        {
+            "team": name,
+            "conference": "AFC",
+            "division": _DIVISIONS[i // 4],
+            "record": "0-0-0",
+            "playoff_probability": 100.0 - i * 6.25,
+            "seed_probabilities": {str(s): (100.0 if s == i % 7 + 1 else 0.0) for s in range(1, 8)},
+            "strength_rating": 1.0,
+        }
+        for i, name in enumerate(afc_teams)
+    ]
+    cp_status = {"Bills": "clinched", "Chargers": "eliminated", "Raiders": "alive"}
+    by_team = {t["team"]: t for t in build_simulated_conference(team_results, "AFC", [], cp_status)}
+    assert by_team["Bills"]["clinched"] is True and by_team["Bills"]["eliminated"] is False
+    assert by_team["Chargers"]["eliminated"] is True and by_team["Chargers"]["clinched"] is False
+    assert by_team["Raiders"]["clinched"] is False and by_team["Raiders"]["eliminated"] is False
+    # Unknown status (solver unavailable / team missing) → neither flag set
+    assert by_team["Jets"]["clinched"] is False and by_team["Jets"]["eliminated"] is False
+    without = build_simulated_conference(team_results, "AFC", [])
+    assert not any(t["clinched"] or t["eliminated"] for t in without)

@@ -646,8 +646,13 @@ Each conference's list always has all 16 teams, ordered by seed 1-16 (seeds
 8-16 use the same conference tiebreak procedure as the playoff bracket —
 `src.standings.rank_conference` — not just raw record). `iterations` is the
 simulation's `iterations_run`, present only for `source: "simulated"`. Each
-team entry carries `playoff_pct` (Simulated) instead of `eliminated`
-(Actual). `last5` is oldest-to-newest, capped at 5 entries; `streak` is the
+team entry carries `eliminated` (CP solver: mathematically out, at the
+cutoff week; `false` if the solver is unavailable). Simulated entries also
+carry `playoff_pct` and `clinched` (CP solver: mathematically in), so a
+simulated 0.0%/100.0% can be told apart from a proven elimination/clinch —
+the frontend shows such unproven extremes as "<0.1%"/">99.9%", and the
+"In the Hunt" list in both modes contains every non-eliminated team below
+seed 7, not just those with a non-zero simulated probability. `last5` is oldest-to-newest, capped at 5 entries; `streak` is the
 trailing same-result run (not capped at 5), or `null` if the team hasn't
 played a game yet within the cutoff.
 
@@ -679,6 +684,11 @@ Round section always includes an Actual-standings subsection (no simulation
 needed, same `cutoff_week` as the rest of the export) and additionally a
 Simulated-seeding subsection whenever `simulation_result` was supplied — each
 subsection is an independently collapsible `<details>` disclosure.
+Playoff percentages follow the live app's rule: a simulated 0.0%/100.0% is
+shown as "<0.1%"/">99.9%" unless the CP solver has proven the team
+eliminated/clinched at the simulation's cutoff week (taken from the
+Simulated Wild Card data's `clinched`/`eliminated` flags), and "In the Hunt"
+lists every non-eliminated team below seed 7.
 
 Every exported page (single page and every bundle page) opens with the live
 app's header — the NFL logo and "NFL PLAYOFF RANKINGS SIM" brand bar

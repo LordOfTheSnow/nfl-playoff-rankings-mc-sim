@@ -2339,6 +2339,7 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(cutoff_week, int):
                 cutoff_week = _auto_detect_cutoff_week(games)
             cutoff_games = [g for g in games if g.week <= cutoff_week]
+            cp_status = self._cp_status_by_team(cutoff_week)
 
             return 200, {
                 "source": "simulated",
@@ -2346,7 +2347,7 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
                 "iterations": sim_result.get("iterations_run"),
                 "conferences": {
                     conf: wildcard.build_simulated_conference(
-                        sim_result["team_results"], conf, cutoff_games
+                        sim_result["team_results"], conf, cutoff_games, cp_status
                     )
                     for conf in ("AFC", "NFC")
                 },
@@ -2370,14 +2371,10 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
             completed_games = [g for g in cutoff_games if g.status == GameStatus.COMPLETED]
             team_strengths = TeamStrengthCalculator().calculate(completed_games)
 
-            clinch_data = self._capture_json_response(
-                self._handle_get_cp_clinch_all, f"/api/cp-clinch-all?cutoff_week={cutoff_week}"
-            )
-            eliminated: dict[str, bool] = {}
-            if clinch_data:
-                for conf_entries in clinch_data.get("conferences", {}).values():
-                    for entry in conf_entries:
-                        eliminated[entry["team"]] = entry.get("status") == "eliminated"
+            eliminated = {
+                team: status == "eliminated"
+                for team, status in self._cp_status_by_team(cutoff_week).items()
+            }
 
             return 200, {
                 "source": "actual",
@@ -2394,6 +2391,21 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
         except Exception as e:
             logger.exception("Error computing Wild Card data")
             return _json_error(500, "Error computing Wild Card data", str(e))
+
+    def _cp_status_by_team(self, cutoff_week: int) -> dict[str, str]:
+        """CP solver status ("clinched"/"eliminated"/"alive"/...) per team at
+        cutoff_week, via the GET /api/cp-clinch-all handler (and its cache).
+        Empty if the solver is unavailable or fails.
+        """
+        clinch_data = self._capture_json_response(
+            self._handle_get_cp_clinch_all, f"/api/cp-clinch-all?cutoff_week={cutoff_week}"
+        )
+        status: dict[str, str] = {}
+        if clinch_data:
+            for conf_entries in clinch_data.get("conferences", {}).values():
+                for entry in conf_entries:
+                    status[entry["team"]] = entry.get("status")
+        return status
 
     @staticmethod
     def _load_export_logos(static_dir: str) -> dict[str, bytes]:

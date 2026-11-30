@@ -657,3 +657,98 @@ class TestExportBundleEndpoint:
             assert handler._sent_code == 409
         finally:
             empty_server.cache.close()
+
+
+# --- Playoff % extremes: proven (CP solver) vs. merely never/always sampled ---
+
+
+@pytest.mark.parametrize(
+    ("pct", "status", "expected"),
+    [
+        (100.0, None, "&gt;99.9%"),
+        (99.96, "alive", "&gt;99.9%"),
+        (100.0, "clinched", "100.0%"),
+        (0.0, None, "&lt;0.1%"),
+        (0.04, "alive", "&lt;0.1%"),
+        (0.0, "eliminated", "0.0%"),
+        (42.25, "clinched", "42.2%"),
+    ],
+)
+def test_format_playoff_pct(pct: float, status: str | None, expected: str) -> None:
+    assert export.format_playoff_pct(pct, status) == expected
+
+
+def _sim_payload_with_extremes() -> tuple[dict, dict]:
+    """A sim_result for all 32 teams plus the matching Simulated wildcard
+    payload: Bills 100% (clinched), Dolphins 100% (not proven), Chargers 0%
+    (eliminated), Titans 0% (not proven)."""
+    from src import wildcard
+    from src.nfl_teams import get_team_conference, get_team_division
+
+    special = {"Bills": 100.0, "Dolphins": 100.0, "Chargers": 0.0, "Titans": 0.0}
+    team_results = [
+        {
+            "team": team,
+            "conference": get_team_conference(team),
+            "division": get_team_division(team)[1],
+            "record": "5-5-0",
+            "playoff_probability": special.get(team, 50.0),
+            "seed_probabilities": {str(s): 0.0 for s in range(1, 8)},
+            "strength_rating": 1.0,
+        }
+        for team in ALL_TEAMS
+    ]
+    cp = {"Bills": "clinched", "Chargers": "eliminated", "Titans": "alive"}
+    wc = {
+        "source": "simulated",
+        "cutoff_week": 12,
+        "iterations": 1000,
+        "conferences": {
+            c: wildcard.build_simulated_conference(team_results, c, [], cp) for c in ("AFC", "NFC")
+        },
+    }
+    return {"team_results": team_results, "top_scenarios": []}, wc
+
+
+def _no_logo(_logo_id: str, _w: int, _h: int) -> str:
+    return ""
+
+
+def _label_for(html: str, team: str) -> str:
+    """The playoff-% label text in the probability-table row for `team`."""
+    row = re.search(rf"<tr[^>]*>(?:(?!</tr>).)*?{team}(?:(?!</tr>).)*?</tr>", html, re.S)
+    assert row, team
+    return re.search(r"width:44px[^>]*>([^<]*)</span>", row.group(0)).group(1)
+
+
+def test_simulation_tables_only_show_proven_extremes() -> None:
+    sim_result, wc = _sim_payload_with_extremes()
+    html = export.render_simulation_content(sim_result, export.bundle_team_link, _no_logo, wildcard_simulated=wc)
+    assert _label_for(html, "Bills") == "100.0%"
+    assert _label_for(html, "Dolphins") == "&gt;99.9%"
+    assert _label_for(html, "Chargers") == "0.0%"
+    assert _label_for(html, "Titans") == "&lt;0.1%"
+
+
+def test_simulated_wildcard_hunt_lists_all_non_eliminated_teams() -> None:
+    _, wc = _sim_payload_with_extremes()
+    html = export.render_wildcard_content(wc, export.bundle_team_link, _no_logo)
+    # Everything after the AFC "In the Hunt" head up to the NFC column is the AFC hunt panel.
+    afc_hunt = html.split("In the Hunt")[1].split('<div class="mdn-conf-head">')[0]
+    # Titans: 0% but not eliminated → still listed, labelled "<0.1%"
+    assert re.search(r"Titans.*?mdn-wc-stat-val\">&lt;0\.1%<", afc_hunt, re.S)
+    # Chargers: 0% and eliminated → hidden
+    assert "Chargers" not in afc_hunt
+    assert "Chargers" not in html.split("In the Hunt")[0]  # nor in the top 7
+
+
+def test_bundle_team_page_uses_cp_status() -> None:
+    page = export.render_team_page_content(
+        "Titans",
+        {"record": {"wins": 1, "losses": 10, "ties": 0, "win_percentage": 0.091}, "games": []},
+        None,
+        {"playoff_probability": 0.0, "seed_probabilities": {}},
+        _no_logo,
+        cp_status="alive",
+    )
+    assert "Playoff probability: &lt;0.1%" in page

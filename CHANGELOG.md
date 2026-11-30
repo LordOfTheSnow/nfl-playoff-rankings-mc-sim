@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-11-30
+
 ### Fixed
+- **Playoff percentages at the extremes**: on the Simulations page (tables and team details), the Simulated Wild Card "In the Hunt" list, and the HTML export (single page and bundle, including team pages), a simulated 0.0% or 100.0% is now shown as "<0.1%" or ">99.9%" unless the CP solver has proven the team eliminated or clinched. Never (or always) making the playoffs in every simulated season doesn't make it impossible (or certain), which previously looked like it contradicted the Standings page's clinch/elimination badges
+- **Simulated Wild Card "In the Hunt"**: now lists every team below seed 7 that isn't mathematically eliminated (same rule as Actual mode), instead of hiding teams with a 0.0% simulated playoff probability; the HTML export follows the same rule
 - **Reproducible simulations**: the coin-toss tiebreaker (last resort when no other step separates tied teams) now draws from each simulation worker's seeded random generator instead of Python's global one. Previously two runs with the same seed could seed teams differently whenever a tie went all the way to a coin toss
 
 ## [1.5.1] - 2026-11-09
@@ -516,7 +520,8 @@ Full "Modernist" redesign of every page (flat red-on-white style, Bootstrap remo
 - Property-based test strategies using Hypothesis
 - 104 unit/integration tests passing
 
-[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.1...HEAD
+[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.2...HEAD
+[1.5.2]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.4.0...v1.4.1

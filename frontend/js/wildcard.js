@@ -249,9 +249,9 @@ function _buildConferenceHtml(conference, teams, source) {
 
   const bye = bySeed[1];
   const matchups = [[2, 7], [3, 6], [4, 5]];
-  const hunt = teams
-    .filter((t) => t.seed >= 8)
-    .filter((t) => (source === "simulated" ? (t.playoff_pct || 0) > 0 : !t.eliminated));
+  // Both modes list every team not mathematically eliminated (CP solver) —
+  // a 0.0% simulated playoff probability alone doesn't rule a team out.
+  const hunt = teams.filter((t) => t.seed >= 8 && !t.eliminated);
 
   let html = `<div><div class="mdn-conf-head"><img src="img/logos/${conference.toLowerCase()}.png" width="26" height="26" alt="${conference} logo"><h2>${conference}</h2></div>`;
 
@@ -344,7 +344,7 @@ function _buildHuntPanelHtml(hunt, source) {
     for (const team of hunt) {
       const right =
         source === "simulated"
-          ? `<div class="mdn-wc-stat"><div class="mdn-wc-stat-val">${(team.playoff_pct || 0).toFixed(1)}%</div><div class="mdn-wc-stat-lbl">Playoff %</div></div>`
+          ? `<div class="mdn-wc-stat"><div class="mdn-wc-stat-val">${App.formatPlayoffPct(team.playoff_pct, team.clinched ? "clinched" : team.eliminated ? "eliminated" : null)}</div><div class="mdn-wc-stat-lbl">Playoff %</div></div>`
           : '<span class="mdn-tag mdn-tag-outline">Not eliminated</span>';
       html +=
         '<div class="mdn-wc-team">' +
