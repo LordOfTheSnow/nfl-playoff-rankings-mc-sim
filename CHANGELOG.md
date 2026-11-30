@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Docker image** now runs on Python 3.15. The build installs dependencies into a virtualenv (`/opt/venv`) and copies that into the runtime stage, so future Python base-image bumps no longer break on a hardcoded `pythonX.Y/site-packages` path
+
+### Fixed
+- Replaced the deprecated `datetime.utcnow()` in the Wild Card endpoint's `last_updated` timestamp (output format unchanged)
+
 ## [1.5.1] - 2026-11-09
 
 ### Fixed
