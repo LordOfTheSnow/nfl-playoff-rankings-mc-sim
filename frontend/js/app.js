@@ -347,6 +347,24 @@ const App = (() => {
     });
   }
 
+  /**
+   * Format a simulated playoff probability (0-100) for display. A Monte
+   * Carlo 0.0%/100.0% only means "never/always in the sampled trials", not
+   * "impossible/certain" — so unless the CP solver has proven the team
+   * eliminated/clinched, those extremes render as "<0.1%"/">99.9%".
+   *
+   * @param {number} pct - Playoff probability in percent.
+   * @param {string|null|undefined} cpStatus - CP solver status
+   *   ("clinched", "eliminated", "alive", ...), or null if unknown.
+   * @returns {string}
+   */
+  function formatPlayoffPct(pct, cpStatus) {
+    const text = (Number(pct) || 0).toFixed(1);
+    if (text === "100.0" && cpStatus !== "clinched") return ">99.9%";
+    if (text === "0.0" && cpStatus !== "eliminated") return "<0.1%";
+    return text + "%";
+  }
+
   // Initialize on DOMContentLoaded
   document.addEventListener("DOMContentLoaded", init);
 
@@ -361,5 +379,6 @@ const App = (() => {
     route,
     getCutoffWeek,
     setCutoffWeek,
+    formatPlayoffPct,
   };
 })();

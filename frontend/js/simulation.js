@@ -614,7 +614,50 @@ async function renderSimulations(contentEl) {
         _showTeamDetail(teamName, results);
       });
     });
+    _loadSimCpStatus(contentEl, results);
   }
+}
+
+/**
+ * CP solver statuses (team → "clinched"/"eliminated"/"alive"/...) for the
+ * cutoff week of the currently shown simulation result, so 0%/100% labels
+ * can tell "never/always in the trials" apart from "mathematically
+ * eliminated/clinched". `results` identifies which result they belong to.
+ */
+let _simCpStatus = { results: null, byTeam: null };
+
+function _simCpStatusFor(teamName) {
+  if (_simCpStatus.results !== window._simulationResults || !_simCpStatus.byTeam) return null;
+  return _simCpStatus.byTeam[teamName] || null;
+}
+
+/**
+ * Fetch CP clinch/elimination statuses for the result's cutoff week (in the
+ * background) and re-label every rendered playoff percentage. Until (or if
+ * never) they arrive, extremes conservatively show as "<0.1%"/">99.9%".
+ *
+ * @param {HTMLElement} contentEl
+ * @param {object} results - The simulation result being displayed.
+ */
+async function _loadSimCpStatus(contentEl, results) {
+  if (_simCpStatus.results !== results) {
+    const cutoff = Number.isInteger(results.cutoff_week_used) ? results.cutoff_week_used : null;
+    const data = await API.fetchCPClinchAll(cutoff);
+    if (!data || !data.conferences) return;
+    const byTeam = {};
+    for (const conf of Object.values(data.conferences)) {
+      if (!Array.isArray(conf)) continue;
+      for (const entry of conf) {
+        if (entry && entry.team) byTeam[entry.team] = entry.status;
+      }
+    }
+    _simCpStatus = { results, byTeam };
+  }
+  if (window._simulationResults !== results) return; // a newer run replaced it
+  contentEl.querySelectorAll("[data-pct-team]").forEach((el) => {
+    const pct = parseFloat(el.getAttribute("data-pct"));
+    el.textContent = App.formatPlayoffPct(pct, _simCpStatusFor(el.getAttribute("data-pct-team")));
+  });
 }
 
 /**
@@ -701,7 +744,7 @@ function _renderPlayoffProbabilityTables(teamResults) {
             <div style="flex:1;height:6px;background:var(--mdn-neutral-200);position:relative">
               <div style="position:absolute;inset:0 auto 0 0;width:${pctNum}%;background:${barColor}"></div>
             </div>
-            <span style="font-size:12px;width:44px;text-align:right;flex:none;opacity:${labelOpacity}">${pctNum.toFixed(1)}%</span>
+            <span data-pct-team="${_escapeHtml(team.team)}" data-pct="${pctNum}" style="font-size:12px;width:44px;text-align:right;flex:none;white-space:nowrap;opacity:${labelOpacity}">${App.formatPlayoffPct(pctNum, _simCpStatusFor(team.team))}</span>
           </div>
         </td>
         <td class="mdn-num">${team.strength_rating.toFixed(3)}</td>
@@ -883,7 +926,7 @@ function _showTeamDetail(teamName, results) {
   html += `<div style="display:flex;gap:36px;flex-wrap:wrap;padding-bottom:20px;border-bottom:1px solid var(--mdn-divider);margin-bottom:22px">
     <div><div class="mdn-stat-lbl" style="height:13px;display:flex;align-items:center;gap:4px;margin-bottom:5px">Conference</div><div class="mdn-stat-val">${_escapeHtml(teamData.conference)}</div></div>
     <div><div class="mdn-stat-lbl" style="height:13px;display:flex;align-items:center;gap:4px;margin-bottom:5px">Division</div><div class="mdn-stat-val">${_escapeHtml(teamData.division)}</div></div>
-    <div><div class="mdn-stat-lbl" style="height:13px;display:flex;align-items:center;gap:4px;margin-bottom:5px">Playoff Probability${_infoIcon(`Share of simulated seasons in which the ${teamName} reach the playoffs — remaining games are simulated from team strength plus noise, tiebreakers applied, then a top-7 conference finish counted. ${hits.toLocaleString()} of ${iterationsRun.toLocaleString()} trials = ${pctVal.toFixed(1)}%.`)}</div><div class="mdn-stat-val">${pctVal.toFixed(1)}%</div></div>
+    <div><div class="mdn-stat-lbl" style="height:13px;display:flex;align-items:center;gap:4px;margin-bottom:5px">Playoff Probability${_infoIcon(`Share of simulated seasons in which the ${teamName} reach the playoffs — remaining games are simulated from team strength plus noise, tiebreakers applied, then a top-7 conference finish counted. ${hits.toLocaleString()} of ${iterationsRun.toLocaleString()} trials = ${pctVal.toFixed(1)}%.`)}</div><div class="mdn-stat-val" data-pct-team="${_escapeHtml(teamName)}" data-pct="${pctVal}">${App.formatPlayoffPct(pctVal, _simCpStatusFor(teamName))}</div></div>
     <div><div class="mdn-stat-lbl" style="height:13px;display:flex;align-items:center;gap:4px;margin-bottom:5px">Strength Rating${_infoIcon("Relative team rating derived from results so far. Higher values win more simulated games; 1.000 is league average.")}</div><div class="mdn-stat-val">${teamData.strength_rating.toFixed(3)}</div></div>
   </div>`;
 
