@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Reproducible simulations**: the coin-toss tiebreaker (last resort when no other step separates tied teams) now draws from each simulation worker's seeded random generator instead of Python's global one. Previously two runs with the same seed could seed teams differently whenever a tie went all the way to a coin toss
+
 ## [1.5.1] - 2026-11-09
 
 ### Fixed

@@ -436,6 +436,7 @@ def _sort_with_tiebreakers(
     all_games: list[Game] | None,
     simulated_game_ids: set[str],
     context: str,
+    rng: random.Random | None = None,
 ) -> list[TeamStanding]:
     """Sort teams using full tiebreaker logic when games are available.
 
@@ -474,7 +475,7 @@ def _sort_with_tiebreakers(
             result.append(group[0])
         else:
             ordered_names = break_tie(
-                [t.team for t in group], all_games, simulated_game_ids, context
+                [t.team for t in group], all_games, simulated_game_ids, context, rng
             )
             for name in ordered_names:
                 result.append(team_lookup[name])
@@ -486,6 +487,7 @@ def _rank_conference_teams(
     conf_teams: list[TeamStanding],
     all_games: list[Game] | None,
     simulated_game_ids: set[str],
+    rng: random.Random | None = None,
 ) -> tuple[list[TeamStanding], list[TeamStanding]]:
     """Order one conference's teams into (division champions, everyone else).
 
@@ -507,12 +509,12 @@ def _rank_conference_teams(
         div_teams = [t for t in conf_teams if t.division == div]
         if not div_teams:
             continue
-        sorted_div = _sort_with_tiebreakers(div_teams, all_games, simulated_game_ids, "division")
+        sorted_div = _sort_with_tiebreakers(div_teams, all_games, simulated_game_ids, "division", rng)
         division_champions.append(sorted_div[0])
         remaining_teams.extend(sorted_div[1:])
 
-    seeded_champions = _sort_with_tiebreakers(division_champions, all_games, simulated_game_ids, "conference")
-    sorted_remaining = _sort_with_tiebreakers(remaining_teams, all_games, simulated_game_ids, "conference")
+    seeded_champions = _sort_with_tiebreakers(division_champions, all_games, simulated_game_ids, "conference", rng)
+    sorted_remaining = _sort_with_tiebreakers(remaining_teams, all_games, simulated_game_ids, "conference", rng)
     return seeded_champions, sorted_remaining
 
 
@@ -521,6 +523,7 @@ def determine_playoff_bracket(
     all_games: list[Game] | None = None,
     simulated_game_ids: set[str] | None = None,
     simulated_outcomes: list[tuple[str, str | None, bool]] | None = None,
+    rng: random.Random | None = None,
 ) -> PlayoffBracket:
     """Determine the 7-team playoff bracket for each conference.
 
@@ -539,6 +542,9 @@ def determine_playoff_bracket(
         standings: List of 32 TeamStanding objects (output of compute_standings).
         all_games: Optional list of all season games (enables full tiebreaker logic).
         simulated_game_ids: Optional set of simulated game IDs (for tiebreaker context).
+        rng: Optional random source for the coin-toss fallback. Pass the
+            trial's seeded RNG to make simulations reproducible; defaults to
+            the global ``random`` module.
 
     Returns:
         PlayoffBracket with afc_seeds and nfc_seeds lists (7 teams each, ordered by seed).
@@ -566,7 +572,7 @@ def determine_playoff_bracket(
         conf_teams = [s for s in standings if s.conference == conf]
 
         seeded_champions, sorted_remaining = _rank_conference_teams(
-            conf_teams, all_games, simulated_game_ids
+            conf_teams, all_games, simulated_game_ids, rng
         )
         for champion in seeded_champions:
             champion.is_division_champion = True
@@ -598,6 +604,7 @@ def rank_conference(
     conference: Conference,
     all_games: list[Game] | None = None,
     simulated_outcomes: list[tuple[str, str | None, bool]] | None = None,
+    rng: random.Random | None = None,
 ) -> list[TeamStanding]:
     """Full 1-16 ranking of one conference, for display purposes beyond the
     7-team playoff bracket (e.g. the Wild Card Round's "In the Hunt" list).
@@ -614,6 +621,8 @@ def rank_conference(
         conference: Which conference to rank.
         all_games: Optional list of all season games (enables full tiebreaker logic).
         simulated_outcomes: Optional simulated game outcomes (see compute_standings).
+        rng: Optional random source for the coin-toss fallback (see
+            determine_playoff_bracket).
 
     Returns:
         List of 16 TeamStanding objects for the given conference, best first.
@@ -632,7 +641,7 @@ def rank_conference(
 
     conf_teams = [s for s in standings if s.conference == conference]
     seeded_champions, sorted_remaining = _rank_conference_teams(
-        conf_teams, all_games, simulated_game_ids
+        conf_teams, all_games, simulated_game_ids, rng
     )
     return seeded_champions + sorted_remaining
 
@@ -1451,19 +1460,21 @@ def _step_net_points_all_games(
     return sorted_teams
 
 
-def _step_coin_toss(teams: list[str]) -> list[str]:
+def _step_coin_toss(teams: list[str], rng: random.Random | None = None) -> list[str]:
     """Tiebreaker step: coin toss (random selection) as final fallback.
 
-    Uses random.random() to produce a random ordering.
+    Shuffles with ``rng`` when given (so seeded simulations are
+    reproducible), otherwise with the global ``random`` module.
 
     Args:
         teams: List of tied team names.
+        rng: Optional random source.
 
     Returns:
         Teams in random order.
     """
     shuffled = list(teams)
-    random.shuffle(shuffled)
+    (rng or random).shuffle(shuffled)
     return shuffled
 
 
@@ -1580,6 +1591,7 @@ def break_tie(
     all_games: list[Game],
     simulated_game_ids: set[str],
     context: str = "division",
+    rng: random.Random | None = None,
 ) -> list[str]:
     """Break a tie between teams using NFL tiebreaker procedures.
 
@@ -1594,6 +1606,7 @@ def break_tie(
         simulated_game_ids: Set of game IDs that were simulated (no point data).
         context: Either 'division' or 'conference' to determine which
             tiebreaker procedure to apply.
+        rng: Optional random source for the coin-toss fallback.
 
     Returns:
         Teams in tiebreaker order (best first).
@@ -1602,7 +1615,7 @@ def break_tie(
         return list(tied_teams)
 
     ordered, unresolved = resolve_tie_order(tied_teams, all_games, simulated_game_ids, context)
-    return [team for team, _ in ordered] + _step_coin_toss(unresolved)
+    return [team for team, _ in ordered] + _step_coin_toss(unresolved, rng)
 
 
 def resolve_tie_order(

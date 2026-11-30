@@ -563,7 +563,7 @@ def _run_trial_batch(
         standings = compute_standings(all_games, outcomes)
 
         # Determine playoff bracket
-        bracket = determine_playoff_bracket(standings, all_games=all_games, simulated_outcomes=outcomes)
+        bracket = determine_playoff_bracket(standings, all_games=all_games, simulated_outcomes=outcomes, rng=rng)
 
         # Record outcomes
         scenario_key: set[tuple[str, int]] = set()
@@ -691,7 +691,7 @@ def _estimate_prob_forced(
                 outcomes.append((game.game_id, winner, is_tie))
 
         standings = compute_standings(all_games, outcomes)
-        bracket = determine_playoff_bracket(standings, all_games=all_games, simulated_outcomes=outcomes)
+        bracket = determine_playoff_bracket(standings, all_games=all_games, simulated_outcomes=outcomes, rng=rng)
 
         for seeds_list in (bracket.afc_seeds, bracket.nfc_seeds):
             for standing in seeds_list:
