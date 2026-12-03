@@ -4,7 +4,7 @@ version = "1.5.2"
 description = "Monte Carlo simulation of NFL playoff rankings — seeding probabilities with full tiebreaker rules"
 requires-python = ">=3.11"
 dependencies = [
-    "httpx==0.28.1",
+    "httpx==0.29.0",
     "ortools>=9.9",
 ]
 
@@ -13,7 +13,7 @@ cp = ["ortools>=9.9"]
 dev = [
     "pytest==9.2.0",
     "hypothesis==6.170.23",
-    "httpx==0.28.1",
+    "httpx==0.29.0",
     "ortools>=9.9",
 ]
 windows = [
