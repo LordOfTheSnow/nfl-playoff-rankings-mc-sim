@@ -101,7 +101,7 @@ class CPSolverConfig:
 
 # Bump whenever a change to this module or to the tiebreakers in standings.py
 # can alter a result: cached rows written by a different version are ignored (see Cache.get_cp_result).
-SOLVER_VERSION = 3
+SOLVER_VERSION = 4
 
 # Seasons simulated per question while looking for a counterexample before
 # attempting a proof (see _find_counterexamples).

@@ -1810,7 +1810,7 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
                                     higher, lower, pair_step, by_name, games
                                 )
                             result.append(by_name[name])
-                        for name in sorted(unresolved):
+                        for name in unresolved:
                             by_name[name]["tiebreaker"] = "Coin toss"
                             result.append(by_name[name])
 

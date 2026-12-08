@@ -1109,6 +1109,13 @@ def _points_scored_and_allowed(
     return (points_for, points_against)
 
 
+def _best_teams(values: dict[str, float]) -> list[str] | None:
+    """Teams sharing the highest value, or None if all teams are level."""
+    best = max(values.values())
+    teams = [team for team, value in values.items() if value == best]
+    return teams if len(teams) < len(values) else None
+
+
 def _step_head_to_head(
     teams: list[str],
     all_games: list[Game],
@@ -1125,7 +1132,7 @@ def _step_head_to_head(
         simulated_game_ids: Set of game IDs that were simulated.
 
     Returns:
-        Teams sorted by head-to-head win%, or None if tie not broken.
+        Teams with the best head-to-head win%, or None if all are level.
     """
     if len(teams) < 2:
         return teams
@@ -1154,14 +1161,7 @@ def _step_head_to_head(
     for team, (w, l, t) in records.items():
         win_pcts[team] = _calculate_win_percentage(w, l, t)
 
-    # Check if there's differentiation
-    pct_values = list(win_pcts.values())
-    if len(set(pct_values)) == 1:
-        return None  # All tied in head-to-head
-
-    # Sort by win% descending
-    sorted_teams = sorted(teams, key=lambda t: win_pcts[t], reverse=True)
-    return sorted_teams
+    return _best_teams(win_pcts)
 
 
 def _step_division_record(
@@ -1177,7 +1177,7 @@ def _step_division_record(
         simulated_game_ids: Set of game IDs that were simulated.
 
     Returns:
-        Teams sorted by division win%, or None if tie not broken.
+        Teams with the best division win%, or None if all are level.
     """
     # Get division games for each team
     win_pcts: dict[str, float] = {}
@@ -1196,12 +1196,7 @@ def _step_division_record(
         w, l, t = _get_record_in_games(team, div_games, simulated_game_ids, _simulated_winners)
         win_pcts[team] = _calculate_win_percentage(w, l, t)
 
-    pct_values = list(win_pcts.values())
-    if len(set(pct_values)) == 1:
-        return None
-
-    sorted_teams = sorted(teams, key=lambda t: win_pcts[t], reverse=True)
-    return sorted_teams
+    return _best_teams(win_pcts)
 
 
 def _record_in_common_games(
@@ -1230,7 +1225,7 @@ def _step_common_games(
         min_common: Minimum number of common opponents required (4 for conference).
 
     Returns:
-        Teams sorted by common games win%, or None if tie not broken.
+        Teams with the best common games win%, or None if all are level.
     """
     common_opps = _get_common_opponents(teams, all_games, simulated_game_ids)
 
@@ -1245,12 +1240,7 @@ def _step_common_games(
         w, l, t = _record_in_common_games(team, common_opps, all_games, simulated_game_ids)
         win_pcts[team] = _calculate_win_percentage(w, l, t)
 
-    pct_values = list(win_pcts.values())
-    if len(set(pct_values)) == 1:
-        return None
-
-    sorted_teams = sorted(teams, key=lambda t: win_pcts[t], reverse=True)
-    return sorted_teams
+    return _best_teams(win_pcts)
 
 
 def _step_conference_record(
@@ -1266,7 +1256,7 @@ def _step_conference_record(
         simulated_game_ids: Set of game IDs that were simulated.
 
     Returns:
-        Teams sorted by conference win%, or None if tie not broken.
+        Teams with the best conference win%, or None if all are level.
     """
     win_pcts: dict[str, float] = {}
     for team in teams:
@@ -1285,12 +1275,7 @@ def _step_conference_record(
         w, l, t = _get_record_in_games(team, conf_games, simulated_game_ids, _simulated_winners)
         win_pcts[team] = _calculate_win_percentage(w, l, t)
 
-    pct_values = list(win_pcts.values())
-    if len(set(pct_values)) == 1:
-        return None
-
-    sorted_teams = sorted(teams, key=lambda t: win_pcts[t], reverse=True)
-    return sorted_teams
+    return _best_teams(win_pcts)
 
 
 def _step_strength_of_victory(
@@ -1306,18 +1291,13 @@ def _step_strength_of_victory(
         simulated_game_ids: Set of game IDs that were simulated.
 
     Returns:
-        Teams sorted by SOV, or None if tie not broken.
+        Teams with the best SOV, or None if all are level.
     """
     sovs: dict[str, float] = {}
     for team in teams:
         sovs[team] = _strength_of_victory(team, all_games, simulated_game_ids)
 
-    sov_values = list(sovs.values())
-    if len(set(sov_values)) == 1:
-        return None
-
-    sorted_teams = sorted(teams, key=lambda t: sovs[t], reverse=True)
-    return sorted_teams
+    return _best_teams(sovs)
 
 
 def _step_strength_of_schedule(
@@ -1333,18 +1313,13 @@ def _step_strength_of_schedule(
         simulated_game_ids: Set of game IDs that were simulated.
 
     Returns:
-        Teams sorted by SOS, or None if tie not broken.
+        Teams with the best SOS, or None if all are level.
     """
     soss: dict[str, float] = {}
     for team in teams:
         soss[team] = _strength_of_schedule(team, all_games, simulated_game_ids)
 
-    sos_values = list(soss.values())
-    if len(set(sos_values)) == 1:
-        return None
-
-    sorted_teams = sorted(teams, key=lambda t: soss[t], reverse=True)
-    return sorted_teams
+    return _best_teams(soss)
 
 
 def _step_point_differential(
@@ -1364,7 +1339,7 @@ def _step_point_differential(
         conference_only: If True, only use conference games.
 
     Returns:
-        Teams sorted by point differential, or None if tie not broken or skipped.
+        Teams with the best point differential, or None if all are level or skipped.
     """
     differentials: dict[str, int] = {}
     for team in teams:
@@ -1376,12 +1351,7 @@ def _step_point_differential(
         pf, pa = result
         differentials[team] = pf - pa
 
-    diff_values = list(differentials.values())
-    if len(set(diff_values)) == 1:
-        return None
-
-    sorted_teams = sorted(teams, key=lambda t: differentials[t], reverse=True)
-    return sorted_teams
+    return _best_teams(differentials)
 
 
 def _step_net_points_common_games(
@@ -1399,7 +1369,7 @@ def _step_net_points_common_games(
         simulated_game_ids: Set of game IDs that were simulated.
 
     Returns:
-        Teams sorted by net points in common games, or None if tie not broken or skipped.
+        Teams with the best net points in common games, or None if all are level or skipped.
     """
     common_opps = _get_common_opponents(teams, all_games, simulated_game_ids)
     if not common_opps:
@@ -1415,12 +1385,7 @@ def _step_net_points_common_games(
             return None  # Skip — simulated games involved
         net_pts[team] = result
 
-    net_values = list(net_pts.values())
-    if len(set(net_values)) == 1:
-        return None
-
-    sorted_teams = sorted(teams, key=lambda t: net_pts[t], reverse=True)
-    return sorted_teams
+    return _best_teams(net_pts)
 
 
 def _step_net_points_all_games(
@@ -1438,7 +1403,7 @@ def _step_net_points_all_games(
         simulated_game_ids: Set of game IDs that were simulated.
 
     Returns:
-        Teams sorted by net points in all games, or None if tie not broken or skipped.
+        Teams with the best net points in all games, or None if all are level or skipped.
     """
     net_pts: dict[str, int] = {}
     for team in teams:
@@ -1452,12 +1417,7 @@ def _step_net_points_all_games(
             return None  # Skip — simulated games involved
         net_pts[team] = result
 
-    net_values = list(net_pts.values())
-    if len(set(net_values)) == 1:
-        return None
-
-    sorted_teams = sorted(teams, key=lambda t: net_pts[t], reverse=True)
-    return sorted_teams
+    return _best_teams(net_pts)
 
 
 def _step_coin_toss(teams: list[str], rng: random.Random | None = None) -> list[str]:
@@ -1595,10 +1555,8 @@ def break_tie(
 ) -> list[str]:
     """Break a tie between teams using NFL tiebreaker procedures.
 
-    Implements multi-team tie handling: applies tiebreaker steps collectively.
-    If a step eliminates one or more teams from the group (i.e., produces a
-    clear best or worst team), the procedure restarts from step 1 for the
-    remaining tied teams.
+    Fills one place at a time (see _find_best), starting over with all teams
+    left for the next one. A coin toss decides between teams no step separates.
 
     In a conference tie, teams of the same division are first put in order by
     the division procedure. Each place then goes to the best of the divisions'
@@ -1637,8 +1595,44 @@ def break_tie(
                 queues = [queue for queue in queues if queue]
             return result
 
-    ordered, unresolved = resolve_tie_order(tied_teams, all_games, simulated_game_ids, context)
-    return [team for team, _ in ordered] + _step_coin_toss(unresolved, rng)
+    remaining = list(tied_teams)
+    placed: list[str] = []
+    while len(remaining) > 1:
+        best, _ = _find_best(remaining, all_games, simulated_game_ids, context)
+        winner = best[0] if len(best) == 1 else _step_coin_toss(best, rng)[0]
+        placed.append(winner)
+        remaining.remove(winner)
+    return placed + remaining
+
+
+def _find_best(
+    tied_teams: list[str],
+    all_games: list[Game],
+    simulated_game_ids: set[str],
+    context: str,
+) -> tuple[list[str], str]:
+    """Find the best of several tied teams.
+
+    Applies the steps in order. A step that separates the teams drops all but
+    the best; if several share the best value, the procedure starts over from
+    step 1 with just those.
+
+    Returns:
+        The best team and the name of the step that decided it. If no step
+        separates the last candidates, all of them and an empty name.
+    """
+    steps = _get_division_steps() if context == "division" else _get_conference_steps()
+    candidates = list(tied_teams)
+    while True:
+        for step_name, step_fn in steps:
+            best = step_fn(candidates, all_games, simulated_game_ids)
+            if best is not None:
+                candidates = best
+                break
+        else:
+            return candidates, ""
+        if len(candidates) == 1:
+            return candidates, step_name
 
 
 def resolve_tie_order(
@@ -1649,10 +1643,9 @@ def resolve_tie_order(
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """Order tied teams using only the deterministic tiebreaker steps.
 
-    Each round applies the steps in order; the first step that separates the
-    remaining teams places the best of them and restarts from step 1 for the
-    rest. Teams that no step separates are returned unordered instead of being
-    coin-tossed, so callers can report them as unresolved.
+    Like break_tie, but stops at the first place no step can decide and
+    returns the teams left as unresolved instead of coin-tossing, so callers
+    can report them.
 
     With context 'conference', teams must be from different divisions; use
     break_tie for a conference tie that includes division rivals.
@@ -1665,24 +1658,19 @@ def resolve_tie_order(
 
     Returns:
         A pair: teams placed best-first as (team, deciding_step_name) tuples,
-        and the teams no step could separate (empty unless the tie is unresolved).
+        and the unresolved teams (empty if the tie is fully broken): first those
+        level for the next place, then any that rank below them, each by name.
     """
-    steps = _get_division_steps() if context == "division" else _get_conference_steps()
-
     remaining = list(tied_teams)
     ordered: list[tuple[str, str]] = []
     last_step = ""
     while len(remaining) > 1:
-        for step_name, step_fn in steps:
-            step_result = step_fn(remaining, all_games, simulated_game_ids)
-            if step_result is not None:
-                best_team = step_result[0]
-                ordered.append((best_team, step_name))
-                remaining.remove(best_team)
-                last_step = step_name
-                break
-        else:
-            return ordered, remaining
+        best, step = _find_best(remaining, all_games, simulated_game_ids, context)
+        if len(best) > 1:
+            return ordered, sorted(best) + sorted(set(remaining) - set(best))
+        ordered.append((best[0], step))
+        remaining.remove(best[0])
+        last_step = step
 
     ordered.extend((team, last_step) for team in remaining)
     return ordered, []

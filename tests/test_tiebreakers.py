@@ -16,6 +16,7 @@ import pytest
 from src.data_client import Game, GameStatus
 from src.standings import (
     break_tie,
+    resolve_tie_order,
     _step_head_to_head,
     _step_division_record,
     _step_common_games,
@@ -107,10 +108,7 @@ class TestHeadToHead:
             _make_game("g3", "Raiders", "Broncos", 28, 21),
         ]
         result = _step_head_to_head(["Chiefs", "Raiders", "Broncos"], games, set())
-        assert result is not None
-        assert result[0] == "Chiefs"  # 2-0 in H2H
-        assert result[1] == "Raiders"  # 1-1 in H2H
-        assert result[2] == "Broncos"  # 0-2 in H2H
+        assert result == ["Chiefs"]  # 2-0 in H2H; Raiders 1-1, Broncos 0-2
 
     def test_h2h_with_simulated_games(self) -> None:
         """Head-to-head includes simulated games."""
@@ -529,3 +527,40 @@ class TestConferenceTieSettlesDivisionsFirst:
             )
             assert sorted(result) == ["Eagles", "Rams", "Seahawks"]
             assert result.index("Rams") < result.index("Seahawks")
+
+
+class TestSharedBestRestartsAmongThoseTeams:
+    """If a step leaves several teams level at the top, the steps start over
+    for just those teams, instead of taking whichever was listed first."""
+
+    # Among the three, Rams and Seahawks are both 2-1 and the Cardinals 0-2.
+    # Rams and Seahawks split their games; the Rams lead on division record.
+    GAMES = [
+        _make_game("g1", "Rams", "Seahawks", 24, 17),
+        _make_game("g2", "Seahawks", "Rams", 24, 17),
+        _make_game("g3", "Rams", "Cardinals", 24, 17),
+        _make_game("g4", "Seahawks", "Cardinals", 24, 17),
+        _make_game("g5", "Rams", "49ers", 24, 17),
+        _make_game("g6", "49ers", "Seahawks", 24, 17),
+    ]
+
+    @pytest.mark.parametrize("teams", list(permutations(["Rams", "Seahawks", "Cardinals"])))
+    def test_independent_of_input_order(self, teams):
+        result = break_tie(list(teams), self.GAMES, set(), context="division")
+        assert result == ["Rams", "Seahawks", "Cardinals"]
+        ordered, unresolved = resolve_tie_order(list(teams), self.GAMES, set())
+        assert ordered[0] == ("Rams", "Div")
+        assert unresolved == []
+
+    @pytest.mark.parametrize("teams", list(permutations(["Rams", "Seahawks", "Cardinals"])))
+    def test_coin_toss_only_among_the_teams_still_level(self, teams):
+        games = self.GAMES[:4]  # nothing separates Rams and Seahawks
+        winners = set()
+        for seed in range(20):
+            result = break_tie(list(teams), games, set(), "division", random.Random(seed))
+            assert result[2] == "Cardinals"
+            winners.add(result[0])
+        assert winners == {"Rams", "Seahawks"}
+        assert resolve_tie_order(list(teams), games, set()) == (
+            [], ["Rams", "Seahawks", "Cardinals"],
+        )
