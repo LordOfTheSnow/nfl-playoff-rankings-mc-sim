@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-08
+
 ### Fixed
 - **Missed eliminations and clinches**: the CP solver now takes tiebreakers into account (head-to-head, division, conference and common-games record, including ties between three or more teams) instead of comparing win totals only. After week 13 of 2026, for example, the Titans and Cardinals are now correctly shown as eliminated
 - **False "clinched" status**: a team could be shown as clinched although it could still miss the playoffs, because the solver ignored that division winners get in with a worse record (e.g. the Cardinals after week 16 of 2020, who then missed out)
@@ -532,7 +534,8 @@ Full "Modernist" redesign of every page (flat red-on-white style, Bootstrap remo
 - Property-based test strategies using Hypothesis
 - 104 unit/integration tests passing
 
-[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.2...HEAD
+[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.3...HEAD
+[1.5.3]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.4.1...v1.5.0
