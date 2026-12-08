@@ -7,7 +7,9 @@ steps, multi-team handling, and coin toss fallback.
 Requirements: 10.4, 10.5, 10.6, 10.13, 10.14
 """
 
+import random
 from datetime import date
+from itertools import permutations
 
 import pytest
 
@@ -483,3 +485,47 @@ class TestDivisionVsConferenceTiebreaker:
         ]
         result = break_tie(["Chiefs", "Bills"], games, set(), context="conference")
         assert result[0] == "Chiefs"  # 2-0 conf vs 1-0 conf
+
+
+class TestConferenceTieSettlesDivisionsFirst:
+    """In a conference tie, only the best team of each division is compared."""
+
+    # Head-to-head among all three would put the Rams (2-1) first. But the
+    # Rams lead the Seahawks within the NFC West, and lost to the Eagles.
+    GAMES = [
+        _make_game("g1", "Eagles", "Rams", 24, 17),
+        _make_game("g2", "Seahawks", "Eagles", 24, 17),
+        _make_game("g3", "Rams", "Seahawks", 24, 17),
+        _make_game("g4", "Seahawks", "Rams", 17, 24),
+    ]
+
+    @pytest.mark.parametrize("teams", list(permutations(["Eagles", "Rams", "Seahawks"])))
+    def test_division_rival_does_not_affect_the_comparison(self, teams):
+        result = break_tie(list(teams), self.GAMES, set(), context="conference")
+        assert result == ["Eagles", "Rams", "Seahawks"]
+
+    def test_tie_within_one_division_uses_division_procedure(self):
+        """Division record comes before conference record for division rivals."""
+        games = [
+            _make_game("g1", "Rams", "49ers", 24, 17),
+            _make_game("g2", "Cardinals", "Seahawks", 24, 17),
+            _make_game("g3", "Seahawks", "Bears", 24, 17),
+            _make_game("g4", "Seahawks", "Lions", 24, 17),
+            _make_game("g5", "Packers", "Rams", 24, 17),
+            _make_game("g6", "Vikings", "Rams", 24, 17),
+        ]
+        result = break_tie(["Seahawks", "Rams"], games, set(), context="conference")
+        assert result == ["Rams", "Seahawks"]
+
+    def test_division_order_holds_when_no_step_separates_the_leaders(self):
+        """A coin toss between divisions can't lift a team over its rival."""
+        games = [
+            _make_game("g1", "Rams", "Seahawks", 24, 17),
+            _make_game("g2", "Rams", "Seahawks", 24, 17),
+        ]
+        for seed in range(20):
+            result = break_tie(
+                ["Seahawks", "Eagles", "Rams"], games, set(), "conference", random.Random(seed)
+            )
+            assert sorted(result) == ["Eagles", "Rams", "Seahawks"]
+            assert result.index("Rams") < result.index("Seahawks")

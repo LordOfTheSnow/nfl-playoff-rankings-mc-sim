@@ -1600,6 +1600,11 @@ def break_tie(
     clear best or worst team), the procedure restarts from step 1 for the
     remaining tied teams.
 
+    In a conference tie, teams of the same division are first put in order by
+    the division procedure. Each place then goes to the best of the divisions'
+    top remaining teams, so a lower-ranked division rival never takes part in
+    the comparison.
+
     Args:
         tied_teams: List of team names that are tied in win percentage.
         all_games: All games in the season (completed and simulated).
@@ -1613,6 +1618,24 @@ def break_tie(
     """
     if len(tied_teams) <= 1:
         return list(tied_teams)
+
+    if context == "conference":
+        by_division: dict[tuple[str, str] | None, list[str]] = {}
+        for team in tied_teams:
+            by_division.setdefault(get_team_division(team), []).append(team)
+        if len(by_division) < len(tied_teams):
+            queues = [
+                break_tie(members, all_games, simulated_game_ids, "division", rng)
+                for members in by_division.values()
+            ]
+            result: list[str] = []
+            while queues:
+                leaders = [queue[0] for queue in queues]
+                best = break_tie(leaders, all_games, simulated_game_ids, "conference", rng)[0]
+                result.append(best)
+                queues[leaders.index(best)].pop(0)
+                queues = [queue for queue in queues if queue]
+            return result
 
     ordered, unresolved = resolve_tie_order(tied_teams, all_games, simulated_game_ids, context)
     return [team for team, _ in ordered] + _step_coin_toss(unresolved, rng)
@@ -1630,6 +1653,9 @@ def resolve_tie_order(
     remaining teams places the best of them and restarts from step 1 for the
     rest. Teams that no step separates are returned unordered instead of being
     coin-tossed, so callers can report them as unresolved.
+
+    With context 'conference', teams must be from different divisions; use
+    break_tie for a conference tie that includes division rivals.
 
     Args:
         tied_teams: List of tied team names.

@@ -296,6 +296,11 @@ its input `TeamStanding` objects (no `seed`/`is_division_champion` side
 effects), since it's a read-only view concern, not a change to the teams'
 actual standings.
 
+Like the bracket, a conference tie that includes division rivals is settled in
+two stages (`standings.break_tie`): the division tiebreakers order the teams of
+each division, then each place goes to the best of the divisions' top remaining
+teams by the conference tiebreakers.
+
 ### Modal-seed assignment (Simulated mode)
 
 A Monte Carlo run gives each team an independent probability distribution
