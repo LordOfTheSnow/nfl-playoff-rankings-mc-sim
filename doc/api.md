@@ -658,12 +658,11 @@ seed 7, not just those with a non-zero simulated probability. `last5` is oldest-
 trailing same-result run (not capped at 5), or `null` if the team hasn't
 played a game yet within the cutoff.
 
-For Simulated mode, seeds 1-7 come from a greedy modal-seed assignment
-(`src.wildcard.assign_modal_seeds`): each division's most likely winner takes
-one of seeds 1-4, and the 3 remaining teams with the highest
-`playoff_probability` take seeds 5-7. Within each group, teams ordered by
-`playoff_probability` descending each claim their own highest-probability
-seed that's still unclaimed — this is a presentation convenience for showing
+For Simulated mode, seeds 1-7 come from `src.wildcard.assign_modal_seeds`:
+each division's most likely winner takes one of seeds 1-4 (in order of
+`playoff_probability`, each claims its own highest-probability seed that's
+still unclaimed), and the 3 remaining teams with the highest
+`playoff_probability` get seeds 5-7 in that order — this is a presentation convenience for showing
 one internally-consistent bracket, not a new probability model.
 
 **Errors:** `400` invalid JSON body, invalid `source`, or (for `source:

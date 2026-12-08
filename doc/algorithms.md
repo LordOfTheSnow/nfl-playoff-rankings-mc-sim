@@ -312,13 +312,18 @@ structure:
 
 1. Each division's most likely winner takes one of seeds 1-4. Only division
    winners can hold those seeds, so a team's division-title probability is
-   the sum of its seed 1-4 probabilities (no separate field is needed).
-2. The 3 remaining teams with the highest `playoff_probability` take seeds
-   5-7.
+   the sum of its seed 1-4 probabilities (no separate field is needed). In
+   order of `playoff_probability`, each winner claims its own
+   highest-probability seed that's still unclaimed.
+2. The 3 remaining teams with the highest `playoff_probability` get seeds
+   5-7 in that order, so they appear in the same order as in the Simulations
+   table.
 
-Within each step, teams are processed in order of `playoff_probability`
-descending, and each claims its own highest-probability seed from that
-step's range that's still unclaimed.
+Division winners aren't simply ordered by `playoff_probability`, because the
+winner of a weak division can be almost certain to get in, but as the 4th
+seed. Wild cards don't claim their own most likely seed, because a team that
+finishes 7th slightly more often than 6th would then leave seed 6 to a weaker
+team.
 
 This is a presentation choice, not a new probability model. The bracket is
 not necessarily the conference's top 7 by `playoff_probability`: a weak

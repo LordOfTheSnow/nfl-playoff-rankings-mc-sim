@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ties between three or more teams**: when several teams share the best result at a tiebreaker step, the tiebreakers now start over for just those teams, as the NFL rules require. Previously the one that happened to be listed first was picked. This affects division and wild card ties everywhere, including simulated probabilities
 - **Strength of victory and strength of schedule**: these tiebreakers now include simulated games, which they previously ignored, and count an opponent once per game, so division rivals met twice count twice
 - **Head-to-head between three or more wild card teams**: now only counts if one team beat, or lost to, each of the others, as the NFL rules require
+- **Simulated Wild Card seeds 5-7**: the wild cards are now seeded by playoff probability, in the same order as on the Simulations page. Previously each took its own most likely seed, which could put a stronger team behind a weaker one. Applies to the Wild Card page and the HTML export
 - **Order of teams with equal playoff odds**: in the Simulations tables and the HTML export, teams that are still alive ("<0.1%") are now listed above eliminated teams (0.0%), and clinched teams (100.0%) above those at ">99.9%". Previously they were mixed alphabetically
 - Clinch/elimination results cached by an earlier version are recalculated automatically. See [Algorithms](doc/algorithms.md#cp-solver--mathematical-clinching--elimination)
 
