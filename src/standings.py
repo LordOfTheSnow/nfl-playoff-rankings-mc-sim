@@ -879,118 +879,59 @@ def _get_games_against_opponents(
     return result
 
 
-def _get_teams_beaten(
-    team: str, all_games: list[Game], simulated_game_ids: set[str]
-) -> list[str]:
-    """Get all teams that a team has beaten (including duplicates for multiple wins).
+def _game_result(game: Game, simulated_game_ids: set[str]) -> tuple[str | None, bool] | None:
+    """(winner, is_tie) of a completed or simulated game, None if undecided."""
+    if game.game_id in simulated_game_ids and game.game_id in _simulated_winners:
+        return _simulated_winners[game.game_id]
+    if game.status != GameStatus.COMPLETED and game.game_id not in simulated_game_ids:
+        return None
+    if game.home_score is None or game.away_score is None:
+        return None
+    if game.home_score == game.away_score:
+        return None, True
+    return (game.home_team if game.home_score > game.away_score else game.away_team), False
 
-    Args:
-        team: Team name.
-        all_games: All games in the season.
-        simulated_game_ids: Set of game IDs that were simulated.
 
-    Returns:
-        List of team names beaten (may contain duplicates).
+def _opponents_win_percentage(
+    team: str, all_games: list[Game], simulated_game_ids: set[str], beaten_only: bool
+) -> float:
+    """Combined win% of a team's opponents, counting each game played.
+
+    An opponent met (or beaten) twice contributes its record twice.
     """
-    beaten: list[str] = []
-    for g in all_games:
-        if g.status != GameStatus.COMPLETED and g.game_id not in simulated_game_ids:
+    points: dict[str, float] = {}
+    played: dict[str, int] = {}
+    opponents: list[str] = []
+    for game in all_games:
+        result = _game_result(game, simulated_game_ids)
+        if result is None:
             continue
-        if g.home_team == team and g.home_score is not None and g.away_score is not None:
-            if g.home_score > g.away_score:
-                beaten.append(g.away_team)
-        elif g.away_team == team and g.home_score is not None and g.away_score is not None:
-            if g.away_score > g.home_score:
-                beaten.append(g.home_team)
-    return beaten
+        winner, is_tie = result
+        for side, other in (
+            (game.home_team, game.away_team), (game.away_team, game.home_team)
+        ):
+            won = not is_tie and winner == side
+            points[side] = points.get(side, 0.0) + (0.5 if is_tie else float(won))
+            played[side] = played.get(side, 0) + 1
+            if side == team and (won or not beaten_only):
+                opponents.append(other)
 
-
-def _compute_team_overall_record(
-    team: str, all_games: list[Game], simulated_game_ids: set[str]
-) -> tuple[int, int, int]:
-    """Compute a team's overall W-L-T record from all played games.
-
-    Args:
-        team: Team name.
-        all_games: All games in the season.
-        simulated_game_ids: Set of game IDs that were simulated.
-
-    Returns:
-        Tuple of (wins, losses, ties).
-    """
-    wins, losses, ties = 0, 0, 0
-    for g in all_games:
-        if g.status != GameStatus.COMPLETED and g.game_id not in simulated_game_ids:
-            continue
-        if g.home_team != team and g.away_team != team:
-            continue
-        if g.home_score is not None and g.away_score is not None:
-            if g.home_score == g.away_score:
-                ties += 1
-            elif (g.home_team == team and g.home_score > g.away_score) or \
-                 (g.away_team == team and g.away_score > g.home_score):
-                wins += 1
-            else:
-                losses += 1
-    return (wins, losses, ties)
+    total_played = sum(played[opp] for opp in opponents)
+    return sum(points[opp] for opp in opponents) / total_played if total_played else 0.0
 
 
 def _strength_of_victory(
     team: str, all_games: list[Game], simulated_game_ids: set[str]
 ) -> float:
-    """Compute strength of victory: combined win% of all teams beaten.
-
-    Args:
-        team: Team name.
-        all_games: All games in the season.
-        simulated_game_ids: Set of game IDs that were simulated.
-
-    Returns:
-        Combined win percentage of all teams beaten, or 0.0 if no wins.
-    """
-    beaten = _get_teams_beaten(team, all_games, simulated_game_ids)
-    if not beaten:
-        return 0.0
-
-    total_wins = 0
-    total_losses = 0
-    total_ties = 0
-    for opp in set(beaten):
-        w, l, t = _compute_team_overall_record(opp, all_games, simulated_game_ids)
-        total_wins += w
-        total_losses += l
-        total_ties += t
-
-    return _calculate_win_percentage(total_wins, total_losses, total_ties)
+    """Combined win percentage of all teams beaten, or 0.0 if no wins."""
+    return _opponents_win_percentage(team, all_games, simulated_game_ids, beaten_only=True)
 
 
 def _strength_of_schedule(
     team: str, all_games: list[Game], simulated_game_ids: set[str]
 ) -> float:
-    """Compute strength of schedule: combined win% of all opponents.
-
-    Args:
-        team: Team name.
-        all_games: All games in the season.
-        simulated_game_ids: Set of game IDs that were simulated.
-
-    Returns:
-        Combined win percentage of all opponents, or 0.0 if no games played.
-    """
-    opponents = _get_opponents(team, all_games, simulated_game_ids)
-    if not opponents:
-        return 0.0
-
-    total_wins = 0
-    total_losses = 0
-    total_ties = 0
-    for opp in set(opponents):
-        w, l, t = _compute_team_overall_record(opp, all_games, simulated_game_ids)
-        total_wins += w
-        total_losses += l
-        total_ties += t
-
-    return _calculate_win_percentage(total_wins, total_losses, total_ties)
+    """Combined win percentage of all opponents, or 0.0 if no games played."""
+    return _opponents_win_percentage(team, all_games, simulated_game_ids, beaten_only=False)
 
 
 def _has_simulated_games(game_ids: set[str], simulated_game_ids: set[str]) -> bool:
@@ -1162,6 +1103,42 @@ def _step_head_to_head(
         win_pcts[team] = _calculate_win_percentage(w, l, t)
 
     return _best_teams(win_pcts)
+
+
+def _step_head_to_head_sweep(
+    teams: list[str],
+    all_games: list[Game],
+    simulated_game_ids: set[str],
+) -> list[str] | None:
+    """Tiebreaker step: head-to-head in a conference tie.
+
+    Two teams are compared directly. With three or more, only a sweep counts:
+    a team that beat each of the others wins, and one that lost to each of
+    them drops out.
+
+    Returns:
+        The teams still in contention, or None if the step separates nobody.
+    """
+    if len(teams) == 2:
+        return _step_head_to_head(teams, all_games, simulated_game_ids)
+
+    margin: dict[tuple[str, str], int] = {}
+    for game in _get_games_between(teams, all_games, simulated_game_ids):
+        result = _game_result(game, simulated_game_ids)
+        if result is None or result[1]:
+            continue
+        winner = result[0]
+        loser = game.away_team if winner == game.home_team else game.home_team
+        margin[winner, loser] = margin.get((winner, loser), 0) + 1
+        margin[loser, winner] = margin.get((loser, winner), 0) - 1
+
+    for team in teams:
+        if all(margin.get((team, other), 0) > 0 for other in teams if other != team):
+            return [team]
+    for team in teams:
+        if all(margin.get((team, other), 0) < 0 for other in teams if other != team):
+            return [other for other in teams if other != team]
+    return None
 
 
 def _step_division_record(
@@ -1498,7 +1475,7 @@ def _get_conference_steps():
     """Return the ordered list of conference tiebreaker step functions.
 
     Conference (wild card) tiebreaker order:
-    1. Head-to-head record (only if all tied teams played each other)
+    1. Head-to-head record (three or more teams: only a sweep counts)
     2. Conference record
     3. Common games record (minimum 4 common opponents)
     4. Strength of victory
@@ -1513,7 +1490,7 @@ def _get_conference_steps():
         List of step functions with signature (teams, all_games, sim_ids) -> list | None.
     """
     def step_h2h(teams, all_games, sim_ids):
-        return _step_head_to_head(teams, all_games, sim_ids)
+        return _step_head_to_head_sweep(teams, all_games, sim_ids)
 
     def step_conf(teams, all_games, sim_ids):
         return _step_conference_record(teams, all_games, sim_ids)
