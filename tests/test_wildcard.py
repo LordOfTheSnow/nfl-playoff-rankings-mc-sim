@@ -145,6 +145,46 @@ def test_assign_modal_seeds_runner_up_cannot_take_division_winner_seed() -> None
 
 
 @given(conference_team_results())
+@settings(max_examples=200)
+def test_assign_modal_seeds_wild_cards_ordered_by_playoff_probability(
+    team_results: list[dict],
+) -> None:
+    """A wild card never ranks behind one with a lower playoff probability."""
+    by_name = {t["team"]: t for t in team_results}
+    by_seed = {seed: by_name[name] for name, seed in assign_modal_seeds(team_results, "AFC").items()}
+    odds = [by_seed[seed]["playoff_probability"] for seed in (5, 6, 7)]
+    assert odds == sorted(odds, reverse=True)
+
+
+def test_assign_modal_seeds_stronger_wild_card_keeps_better_seed() -> None:
+    """2026 week 13: the Bengals finish 7th slightly more often than 6th, but
+    must not leave seed 6 to the Patriots. The Jaguars' high odds come from a
+    weak division, so they still get seed 4."""
+    rows = [
+        ("Bills", "East", 99.9, (61.3, 22.6, 10.4, 2.8, 1.4, 1.0, 0.4)),
+        ("Jaguars", "South", 97.5, (3.8, 14.3, 25.3, 53.3, 0.0, 0.2, 0.6)),
+        ("Broncos", "West", 97.0, (21.6, 20.0, 13.3, 2.8, 24.0, 9.7, 5.6)),
+        ("Chiefs", "West", 96.5, (7.3, 20.0, 10.9, 4.0, 34.6, 12.8, 6.8)),
+        ("Steelers", "North", 89.7, (4.2, 14.7, 19.5, 10.3, 9.3, 17.7, 14.2)),
+        ("Bengals", "North", 78.2, (1.2, 6.6, 11.6, 10.3, 10.0, 18.5, 20.0)),
+        ("Patriots", "East", 71.4, (0.6, 0.7, 0.8, 0.7, 17.9, 24.3, 26.3)),
+        ("Browns", "North", 62.3, (0.0, 1.1, 8.0, 12.5, 2.8, 15.1, 22.9)),
+    ]
+    team_results = [
+        {
+            "team": team, "conference": "AFC", "division": division,
+            "playoff_probability": odds,
+            "seed_probabilities": {str(s): p for s, p in enumerate(seeds, start=1)},
+        }
+        for team, division, odds, seeds in rows
+    ]
+    assert assign_modal_seeds(team_results, "AFC") == {
+        "Bills": 1, "Broncos": 2, "Steelers": 3, "Jaguars": 4,
+        "Chiefs": 5, "Bengals": 6, "Patriots": 7,
+    }
+
+
+@given(conference_team_results())
 @settings(max_examples=50)
 def test_assign_modal_seeds_ignores_other_conference(team_results: list[dict]) -> None:
     for t in team_results:

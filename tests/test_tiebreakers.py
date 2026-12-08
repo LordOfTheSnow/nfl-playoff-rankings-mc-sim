@@ -7,13 +7,19 @@ steps, multi-team handling, and coin toss fallback.
 Requirements: 10.4, 10.5, 10.6, 10.13, 10.14
 """
 
+import random
 from datetime import date
+from itertools import permutations
 
 import pytest
 
 from src.data_client import Game, GameStatus
 from src.standings import (
     break_tie,
+    compute_standings,
+    rank_conference,
+    resolve_tie_order,
+    Conference,
     _step_head_to_head,
     _step_division_record,
     _step_common_games,
@@ -105,10 +111,7 @@ class TestHeadToHead:
             _make_game("g3", "Raiders", "Broncos", 28, 21),
         ]
         result = _step_head_to_head(["Chiefs", "Raiders", "Broncos"], games, set())
-        assert result is not None
-        assert result[0] == "Chiefs"  # 2-0 in H2H
-        assert result[1] == "Raiders"  # 1-1 in H2H
-        assert result[2] == "Broncos"  # 0-2 in H2H
+        assert result == ["Chiefs"]  # 2-0 in H2H; Raiders 1-1, Broncos 0-2
 
     def test_h2h_with_simulated_games(self) -> None:
         """Head-to-head includes simulated games."""
@@ -483,3 +486,171 @@ class TestDivisionVsConferenceTiebreaker:
         ]
         result = break_tie(["Chiefs", "Bills"], games, set(), context="conference")
         assert result[0] == "Chiefs"  # 2-0 conf vs 1-0 conf
+
+
+class TestConferenceTieSettlesDivisionsFirst:
+    """In a conference tie, only the best team of each division is compared."""
+
+    # Head-to-head among all three would put the Rams (2-1) first. But the
+    # Rams lead the Seahawks within the NFC West, and lost to the Eagles.
+    GAMES = [
+        _make_game("g1", "Eagles", "Rams", 24, 17),
+        _make_game("g2", "Seahawks", "Eagles", 24, 17),
+        _make_game("g3", "Rams", "Seahawks", 24, 17),
+        _make_game("g4", "Seahawks", "Rams", 17, 24),
+    ]
+
+    @pytest.mark.parametrize("teams", list(permutations(["Eagles", "Rams", "Seahawks"])))
+    def test_division_rival_does_not_affect_the_comparison(self, teams):
+        result = break_tie(list(teams), self.GAMES, set(), context="conference")
+        assert result == ["Eagles", "Rams", "Seahawks"]
+
+    def test_tie_within_one_division_uses_division_procedure(self):
+        """Division record comes before conference record for division rivals."""
+        games = [
+            _make_game("g1", "Rams", "49ers", 24, 17),
+            _make_game("g2", "Cardinals", "Seahawks", 24, 17),
+            _make_game("g3", "Seahawks", "Bears", 24, 17),
+            _make_game("g4", "Seahawks", "Lions", 24, 17),
+            _make_game("g5", "Packers", "Rams", 24, 17),
+            _make_game("g6", "Vikings", "Rams", 24, 17),
+        ]
+        result = break_tie(["Seahawks", "Rams"], games, set(), context="conference")
+        assert result == ["Rams", "Seahawks"]
+
+    def test_division_order_holds_when_no_step_separates_the_leaders(self):
+        """A coin toss between divisions can't lift a team over its rival."""
+        games = [
+            _make_game("g1", "Rams", "Seahawks", 24, 17),
+            _make_game("g2", "Rams", "Seahawks", 24, 17),
+        ]
+        for seed in range(20):
+            result = break_tie(
+                ["Seahawks", "Eagles", "Rams"], games, set(), "conference", random.Random(seed)
+            )
+            assert sorted(result) == ["Eagles", "Rams", "Seahawks"]
+            assert result.index("Rams") < result.index("Seahawks")
+
+
+class TestSharedBestRestartsAmongThoseTeams:
+    """If a step leaves several teams level at the top, the steps start over
+    for just those teams, instead of taking whichever was listed first."""
+
+    # Among the three, Rams and Seahawks are both 2-1 and the Cardinals 0-2.
+    # Rams and Seahawks split their games; the Rams lead on division record.
+    GAMES = [
+        _make_game("g1", "Rams", "Seahawks", 24, 17),
+        _make_game("g2", "Seahawks", "Rams", 24, 17),
+        _make_game("g3", "Rams", "Cardinals", 24, 17),
+        _make_game("g4", "Seahawks", "Cardinals", 24, 17),
+        _make_game("g5", "Rams", "49ers", 24, 17),
+        _make_game("g6", "49ers", "Seahawks", 24, 17),
+    ]
+
+    @pytest.mark.parametrize("teams", list(permutations(["Rams", "Seahawks", "Cardinals"])))
+    def test_independent_of_input_order(self, teams):
+        result = break_tie(list(teams), self.GAMES, set(), context="division")
+        assert result == ["Rams", "Seahawks", "Cardinals"]
+        ordered, unresolved = resolve_tie_order(list(teams), self.GAMES, set())
+        assert ordered[0] == ("Rams", "Div")
+        assert unresolved == []
+
+    @pytest.mark.parametrize("teams", list(permutations(["Rams", "Seahawks", "Cardinals"])))
+    def test_coin_toss_only_among_the_teams_still_level(self, teams):
+        games = self.GAMES[:4]  # nothing separates Rams and Seahawks
+        winners = set()
+        for seed in range(20):
+            result = break_tie(list(teams), games, set(), "division", random.Random(seed))
+            assert result[2] == "Cardinals"
+            winners.add(result[0])
+        assert winners == {"Rams", "Seahawks"}
+        assert resolve_tie_order(list(teams), games, set()) == (
+            [], ["Rams", "Seahawks", "Cardinals"],
+        )
+
+
+class TestStrengthCountsEveryGame:
+    """Strength of victory/schedule: combined record over all games played."""
+
+    def test_opponent_met_twice_counts_twice(self):
+        games = [
+            _make_game("g1", "Chiefs", "Raiders", 24, 17),
+            _make_game("g2", "Raiders", "Chiefs", 17, 24),
+            _make_game("g3", "Chiefs", "Ravens", 24, 17),
+            _make_game("g4", "Ravens", "Browns", 24, 17),
+        ]
+        # Raiders 0-2 (twice) and Ravens 1-1: 1 win in 6 games
+        assert _strength_of_victory("Chiefs", games, set()) == pytest.approx(1 / 6)
+        assert _strength_of_schedule("Chiefs", games, set()) == pytest.approx(1 / 6)
+
+    def test_simulated_games_count(self):
+        """Same record and conference record; only simulated games separate
+        the Chiefs (beat the 1-1 Ravens) from the Bills (beat the 0-2 Browns)."""
+        pairings = [
+            ("g1", "Chiefs", "Ravens"), ("g2", "Bills", "Browns"),
+            ("g3", "Ravens", "Bengals"), ("g4", "Steelers", "Browns"),
+        ]
+        games = [
+            Game(
+                game_id=gid, week=1, date=date(2024, 9, 5), home_team=home,
+                away_team=away, status=GameStatus.SCHEDULED,
+            )
+            for gid, home, away in pairings
+        ]
+        outcomes = [(gid, home, False) for gid, home, _ in pairings]
+        standings = compute_standings(games, simulated_outcomes=outcomes)
+        for seed in range(10):
+            ranking = [
+                s.team for s in rank_conference(
+                    standings, Conference.AFC, games, outcomes, random.Random(seed)
+                )
+            ]
+            assert ranking.index("Chiefs") < ranking.index("Bills")
+
+
+class TestConferenceHeadToHeadSweep:
+    """With three or more teams, conference head-to-head needs a sweep."""
+
+    TEAMS = ["Bills", "Steelers", "Texans"]
+
+    @pytest.mark.parametrize("teams", list(permutations(TEAMS)))
+    def test_beating_all_others_wins_even_if_they_did_not_meet(self, teams):
+        games = [
+            _make_game("g1", "Bills", "Steelers", 24, 17),
+            _make_game("g2", "Bills", "Texans", 24, 17),
+            # Better conference record than the Bills for both others
+            _make_game("g3", "Jets", "Bills", 24, 17),
+            _make_game("g4", "Dolphins", "Bills", 24, 17),
+            *(_make_game(f"s{i}", "Steelers", "Browns", 24, 17) for i in range(3)),
+            *(_make_game(f"t{i}", "Texans", "Colts", 24, 17) for i in range(2)),
+        ]
+        ordered, _ = resolve_tie_order(list(teams), games, set(), "conference")
+        assert ordered[0] == ("Bills", "H2H")
+
+    @pytest.mark.parametrize("teams", list(permutations(TEAMS)))
+    def test_losing_to_all_others_drops_out(self, teams):
+        games = [
+            _make_game("g1", "Steelers", "Bills", 24, 17),
+            _make_game("g2", "Texans", "Bills", 24, 17),
+            # Bills have the best conference record, then the Texans
+            *(_make_game(f"b{i}", "Bills", "Jets", 24, 17) for i in range(9)),
+            _make_game("g3", "Browns", "Steelers", 24, 17),
+            _make_game("g4", "Browns", "Steelers", 24, 17),
+            _make_game("g5", "Colts", "Texans", 24, 17),
+        ]
+        ordered, _ = resolve_tie_order(list(teams), games, set(), "conference")
+        assert ordered[0] == ("Texans", "Conf")
+
+    @pytest.mark.parametrize("teams", list(permutations(TEAMS)))
+    def test_better_percentage_without_a_sweep_does_not_count(self, teams):
+        """Bills are 1-0-1 among the three, but the conference record decides."""
+        games = [
+            _make_game("g1", "Bills", "Steelers", 24, 17),
+            _make_game("g2", "Bills", "Texans", 20, 20),
+            _make_game("g3", "Steelers", "Texans", 24, 24),
+            _make_game("g4", "Jets", "Bills", 24, 17),
+            _make_game("g5", "Jets", "Bills", 24, 17),
+            _make_game("g6", "Texans", "Colts", 24, 17),
+        ]
+        ordered, _ = resolve_tie_order(list(teams), games, set(), "conference")
+        assert ordered[0] == ("Texans", "Conf")

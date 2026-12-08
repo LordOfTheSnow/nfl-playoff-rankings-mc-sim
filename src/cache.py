@@ -627,9 +627,10 @@ class Cache:
             season: The season year.
             result: The CPSolverResult to cache.
         """
-        from src.cp_solver import ClinchStatus
+        from src.cp_solver import SOLVER_VERSION
 
         result_dict = {
+            "solver_version": SOLVER_VERSION,
             "team": result.team,
             "status": result.status.value,
             "clinched": result.clinched,
@@ -660,7 +661,8 @@ class Cache:
         """Retrieve a cached CP solver result.
 
         Deserializes the stored JSON back into a CPSolverResult.
-        Returns None if no cached result exists for the given key.
+        Returns None if no cached result exists for the given key, or if it
+        was computed by a different solver version.
 
         Args:
             team: Team name.
@@ -670,7 +672,7 @@ class Cache:
         Returns:
             The cached CPSolverResult, or None if not found.
         """
-        from src.cp_solver import ClinchStatus, CPSolverResult
+        from src.cp_solver import SOLVER_VERSION, ClinchStatus, CPSolverResult
 
         row = self._conn.execute(
             "SELECT result_json FROM cp_solver_cache WHERE team = ? AND cutoff_week = ? AND season = ?",
@@ -681,11 +683,10 @@ class Cache:
             return None
 
         data = json.loads(row["result_json"])
-        if "clinched_division" not in data or "clinched_homefield" not in data:
-            # Pre-0.7.4 cache row, written before these fields existed.
-            # Treat as a miss rather than silently defaulting to False —
-            # that previously made stale rows serve permanently wrong
-            # clinched_division/clinched_homefield status (never re-solved).
+        if data.get("solver_version") != SOLVER_VERSION:
+            # Written by a solver that may have answered differently. Treat as
+            # a miss, or the outdated status would be served until the next
+            # data fetch (for past seasons: forever).
             return None
         return CPSolverResult(
             team=data["team"],

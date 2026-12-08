@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-08
+
+### Fixed
+- **Missed eliminations and clinches**: the CP solver now takes tiebreakers into account (head-to-head, division, conference and common-games record, including ties between three or more teams) instead of comparing win totals only. After week 13 of 2026, for example, the Titans and Cardinals are now correctly shown as eliminated
+- **False "clinched" status**: a team could be shown as clinched although it could still miss the playoffs, because the solver ignored that division winners get in with a worse record (e.g. the Cardinals after week 16 of 2020, who then missed out)
+- **False "eliminated" status**: tied games now count as half a win when the solver compares records (e.g. the Colts after week 15 of 2022)
+- **Wild card ties**: when tied teams include division rivals, they are now first put in order by the division tiebreakers, and only the best team left in each division is compared for the next spot, as the NFL rules require. Previously all tied teams were compared at once, which could put the wrong team in a wild card spot or swap wild card seeds (e.g. the Rams and 49ers at the end of 2025). This affects the Standings and Wild Card pages, the HTML export and simulated probabilities
+- **Ties between three or more teams**: when several teams share the best result at a tiebreaker step, the tiebreakers now start over for just those teams, as the NFL rules require. Previously the one that happened to be listed first was picked. This affects division and wild card ties everywhere, including simulated probabilities
+- **Strength of victory and strength of schedule**: these tiebreakers now include simulated games, which they previously ignored, and count an opponent once per game, so division rivals met twice count twice
+- **Head-to-head between three or more wild card teams**: now only counts if one team beat, or lost to, each of the others, as the NFL rules require
+- **Simulated Wild Card seeds 5-7**: the wild cards are now seeded by playoff probability, in the same order as on the Simulations page. Previously each took its own most likely seed, which could put a stronger team behind a weaker one. Applies to the Wild Card page and the HTML export
+- **Order of teams with equal playoff odds**: in the Simulations tables and the HTML export, teams that are still alive ("<0.1%") are now listed above eliminated teams (0.0%), and clinched teams (100.0%) above those at ">99.9%". Previously they were mixed alphabetically
+- Clinch/elimination results cached by an earlier version are recalculated automatically. See [Algorithms](doc/algorithms.md#cp-solver--mathematical-clinching--elimination)
+
 ## [1.5.2] - 2026-11-30
 
 ### Fixed
@@ -520,7 +534,8 @@ Full "Modernist" redesign of every page (flat red-on-white style, Bootstrap remo
 - Property-based test strategies using Hypothesis
 - 104 unit/integration tests passing
 
-[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.2...HEAD
+[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.3...HEAD
+[1.5.3]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.4.1...v1.5.0

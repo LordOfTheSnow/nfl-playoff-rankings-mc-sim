@@ -730,6 +730,20 @@ def test_simulation_tables_only_show_proven_extremes() -> None:
     assert _label_for(html, "Titans") == "&lt;0.1%"
 
 
+def test_simulation_tables_rank_proven_extremes_outermost() -> None:
+    """At equal odds, eliminated teams come last and clinched teams first,
+    even where the alphabet says otherwise."""
+    sim_result, _ = _sim_payload_with_extremes()
+    cp = {"Dolphins": "clinched", "Bills": "alive", "Chargers": "eliminated", "Titans": "alive"}
+    html = export.render_simulation_content(
+        sim_result, export.bundle_team_link, _no_logo, cp_status=cp
+    )
+    for title in ("AFC Playoff Probabilities", "AFC Seeding Probabilities"):
+        table = html.split(title)[1].split("</table>")[0]
+        assert table.index("Dolphins") < table.index("Bills")
+        assert table.index("Titans") < table.index("Chargers")
+
+
 def test_simulated_wildcard_hunt_lists_all_non_eliminated_teams() -> None:
     _, wc = _sim_payload_with_extremes()
     html = export.render_wildcard_content(wc, export.bundle_team_link, _no_logo)

@@ -19,7 +19,7 @@ import os
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from pathlib import Path
@@ -1810,7 +1810,7 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
                                     higher, lower, pair_step, by_name, games
                                 )
                             result.append(by_name[name])
-                        for name in sorted(unresolved):
+                        for name in unresolved:
                             by_name[name]["tiebreaker"] = "Coin toss"
                             result.append(by_name[name])
 
@@ -1835,7 +1835,7 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
             response = {
                 "conferences": conferences,
                 "bracket": bracket_data,
-                "last_updated": datetime.utcnow().isoformat() + "Z",
+                "last_updated": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             }
             self._send_json_response(200, response)
         except Exception as e:

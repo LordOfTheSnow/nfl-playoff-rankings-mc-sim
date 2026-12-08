@@ -431,6 +431,20 @@ class TestCPClinchEndpointResponse:
         assert "Timed out" in body["error"]
 
 
+class TestSolverVersionInvalidatesCPCache:
+    """Results cached by another solver version must be solved again."""
+
+    def test_result_from_other_version_is_a_miss(self, server_with_games):
+        cache = server_with_games.cache
+        result = CPSolverResult(team="Bills", status=ClinchStatus.ALIVE)
+        with patch("src.cp_solver.SOLVER_VERSION", -1):
+            cache.store_cp_result("Bills", 2, 2024, result)
+        assert cache.get_cp_result("Bills", 2, 2024) is None
+
+        cache.store_cp_result("Bills", 2, 2024, result)
+        assert cache.get_cp_result("Bills", 2, 2024) == result
+
+
 class TestFetchDataInvalidatesCPCache:
     """Test that POST /api/fetch-data invalidates cached CP solver results."""
 

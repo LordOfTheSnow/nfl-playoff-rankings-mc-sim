@@ -90,31 +90,29 @@ def _division_title_probability(team_result: dict[str, Any]) -> float:
     return sum(float(seed_probs.get(str(s), 0) or 0) for s in _DIVISION_WINNER_SEEDS)
 
 
-def _claim_modal_seeds(
-    teams: list[dict[str, Any]],
-    seeds: tuple[int, ...],
-    assigned: dict[str, int],
-) -> None:
-    """Teams, highest playoff_probability first, each claim the seed out of
-    `seeds` their own seed_probabilities ranks highest among those unclaimed.
+def _claim_modal_seeds(winners: list[dict[str, Any]]) -> dict[str, int]:
+    """Division winners, highest playoff_probability first, each claim the
+    seed (1-4) their own seed_probabilities ranks highest among those
+    unclaimed.
     """
-    taken: set[int] = set()
-    for t in sorted(teams, key=lambda t: -_playoff_probability(t)):
+    assigned: dict[str, int] = {}
+    unclaimed = list(_DIVISION_WINNER_SEEDS)
+    for t in sorted(winners, key=lambda t: -_playoff_probability(t)):
         seed_probs = t.get("seed_probabilities") or {}
-        candidates = sorted(seeds, key=lambda s: -float(seed_probs.get(str(s), 0) or 0))
-        for seed in candidates:
-            if seed not in taken:
-                taken.add(seed)
-                assigned[t["team"]] = seed
-                break
+        seed = max(unclaimed, key=lambda s: float(seed_probs.get(str(s), 0) or 0))
+        unclaimed.remove(seed)
+        assigned[t["team"]] = seed
+    return assigned
 
 
 def assign_modal_seeds(team_results: list[dict[str, Any]], conference: str) -> dict[str, int]:
-    """Greedy modal-seed assignment for one conference's Simulated bracket.
+    """Seed assignment for one conference's Simulated bracket.
 
     Mirrors the NFL's bracket structure: each division's most likely winner
-    claims one of seeds 1-4, then the 3 remaining teams with the highest
-    playoff_probability claim seeds 5-7. A likely division winner therefore
+    claims one of seeds 1-4 (see _claim_modal_seeds), then the 3 remaining
+    teams with the highest playoff_probability get seeds 5-7 in that order.
+    Wild cards don't claim their own most likely seed, since a stronger team
+    could then end up behind a weaker one. A likely division winner therefore
     makes the bracket even if its playoff_probability ranks below 7th in the
     conference.
 
@@ -139,12 +137,11 @@ def assign_modal_seeds(team_results: list[dict[str, Any]], conference: str) -> d
     winner_names = {t["team"] for t in winners}
     wild_cards = sorted(
         (t for t in conf_teams if t["team"] not in winner_names),
-        key=lambda t: -_playoff_probability(t),
-    )[:len(_WILD_CARD_SEEDS)]
+        key=lambda t: (-_playoff_probability(t), t["team"]),
+    )
 
-    assigned: dict[str, int] = {}
-    _claim_modal_seeds(winners, _DIVISION_WINNER_SEEDS, assigned)
-    _claim_modal_seeds(wild_cards, _WILD_CARD_SEEDS, assigned)
+    assigned = _claim_modal_seeds(winners)
+    assigned.update((t["team"], seed) for t, seed in zip(wild_cards, _WILD_CARD_SEEDS))
     return assigned
 
 

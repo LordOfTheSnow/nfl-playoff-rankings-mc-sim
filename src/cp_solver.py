@@ -3,28 +3,29 @@
 Uses Google OR-Tools CP-SAT to determine whether an NFL team has
 mathematically clinched or been eliminated from playoff contention.
 
-The solver uses a hybrid strategy:
-1. CP-SAT constrains the arithmetic: win/loss/tie counts, record bounds,
-   and simple dominance relationships.
-2. For each candidate record assignment that passes CP-SAT filtering, the
-   existing standings engine (with full tiebreaker logic) determines the
-   actual playoff bracket.
-3. This avoids encoding ~11 tiebreaker steps as constraints while still
-   leveraging CP-SAT's propagation to prune impossible record combinations.
+1. The real standings engine plays out a few seasons chosen to contradict a
+   clinch or elimination. Finding one settles the question.
+2. Otherwise CP-SAT tries to prove the claim on a model of how the playoff
+   field is filled, including the first tiebreakers. The model allows every
+   outcome that is really possible (and some that aren't), so a status is
+   only reported when it is proven; anything else stays "alive".
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import random
 import time
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from enum import Enum
+from itertools import combinations
 from multiprocessing import Pool
 from typing import Any
 
 from src.data_client import Game, GameStatus, derive_season_weeks
-from src.nfl_teams import ALL_TEAMS, get_team_conference, get_team_division
+from src.nfl_teams import ALL_TEAMS, NFL_TEAMS, get_team_conference
 from src.standings import compute_standings, determine_playoff_bracket
 
 logger = logging.getLogger(__name__)
@@ -98,820 +99,420 @@ class CPSolverConfig:
     enumeration_threshold: int = 13
 
 
+# Bump whenever a change to this module or to the tiebreakers in standings.py
+# can alter a result: cached rows written by a different version are ignored (see Cache.get_cp_result).
+SOLVER_VERSION = 5
+
+# Seasons simulated per question while looking for a counterexample before
+# attempting a proof (see _find_counterexamples).
+_COUNTEREXAMPLE_TRIALS = 24
+
+# A cross-division tie only uses the common-games step with at least this many.
+_MIN_COMMON_OPPONENTS = 4
+
 # Valid team names set for O(1) lookup
 _VALID_TEAMS: frozenset[str] = frozenset(ALL_TEAMS)
 
 
-def _check_division_clinch(
-    team: str,
-    all_games: list[Game],
-    cutoff_week: int,
-    remaining_games: list[Game],
-    fixed_standings: dict[str, tuple[int, int, int]],
-    all_contenders: list[str],
-    conference: str,
-    config: CPSolverConfig,
-) -> bool:
-    """Check if a team has mathematically clinched their division title.
+def _is_open(game: Game, cutoff_week: int) -> bool:
+    """True if the game's result is still undecided as of cutoff_week.
 
-    Uses CP-SAT to prove whether any combination of remaining game outcomes
-    can result in a division rival finishing as division champion. Accounts
-    for head-to-head tiebreakers between division rivals.
-
-    Strategy: model "target team does NOT win division" and check feasibility.
-    If INFEASIBLE → the team has clinched the division.
-
-    Args:
-        team: Target team name.
-        all_games: All season games.
-        cutoff_week: Games in weeks <= cutoff are fixed.
-        remaining_games: Remaining games to be decided.
-        fixed_standings: Dict mapping team name to (wins, losses, ties).
-        all_contenders: All contender team names.
-        conference: Team's conference.
-        config: Solver configuration.
-
-    Returns:
-        True if the team has clinched their division, False otherwise.
+    A cancelled game is never made up, so it isn't open (nor does it count).
     """
-    if not ORTOOLS_AVAILABLE:
+    if game.status == GameStatus.CANCELLED:
         return False
+    return game.week > cutoff_week or game.status != GameStatus.COMPLETED
 
-    team_div_info = get_team_division(team)
-    if not team_div_info:
-        return False
-    _, team_div = team_div_info
 
-    # Identify division rivals in contenders
-    div_rivals = []
-    for t in all_contenders:
-        if t == team:
-            continue
-        t_div_info = get_team_division(t)
-        if t_div_info and t_div_info[1] == team_div:
-            div_rivals.append(t)
+class _PlayoffFieldModel:
+    """CP-SAT model of how one conference's playoff field is filled.
 
-    if not div_rivals:
-        # No division rivals in contenders — clinched by default
-        return True
+    Follows the NFL procedure: each division is put in order (first place is
+    the champion), then three wild cards are picked one at a time, each time
+    comparing only the best team left in every division.
 
-    # Quick arithmetic check first (avoids solver overhead when obvious)
-    team_min_wins = fixed_standings.get(team, (0, 0, 0))[0]
-    for rival in div_rivals:
-        rival_fixed = fixed_standings.get(rival, (0, 0, 0))[0]
-        rival_remaining = sum(
-            1 for g in remaining_games
-            if g.home_team == rival or g.away_team == rival
-        )
-        if rival_fixed + rival_remaining < team_min_wins:
-            continue  # This rival can't reach target — skip
-        # At least one rival can potentially tie or beat → need solver
-        break
-    else:
-        # All rivals' max wins < team's min wins → clinched (no solver needed)
-        return True
+    The model is a *relaxation*: every real final table is a solution, but a
+    solution may be impossible in reality, because only the first tiebreakers
+    are modeled (division ties: head-to-head, division, common-games and
+    conference record; conference ties: head-to-head, conference and
+    common-games record). Ties that survive those may go either way. So
+    INFEASIBLE is a proof, while FEASIBLE proves nothing.
 
-    # --- CP-SAT approach: can any rival beat target in the division? ---
-    # Build model with only division-relevant teams and games
-    div_teams = [team] + div_rivals
-    div_games = [
-        g for g in remaining_games
-        if g.home_team in div_teams or g.away_team in div_teams
-    ]
+    Records are compared as points (win 2, tie 1) relative to games played,
+    i.e. by win percentage, without fractions.
+    """
 
-    if not div_games:
-        # No remaining games involving division teams — check fixed standings
-        for rival in div_rivals:
-            rival_wins = fixed_standings.get(rival, (0, 0, 0))[0]
-            if rival_wins >= team_min_wins:
-                return False  # Rival already matches/exceeds
-        return True
+    def __init__(self, conference: str, all_games: list[Game], cutoff_week: int) -> None:
+        self.model = cp_model.CpModel()
+        self._divisions = {d: list(ts) for d, ts in NFL_TEAMS[conference].items()}
+        self._division_of = {t: d for d, ts in self._divisions.items() for t in ts}
+        self._teams = list(self._division_of)
 
-    # Build a focused model using the existing infrastructure
-    model, game_outcome_vars, team_record_vars = _build_ranking_model(
-        team=team, conference=conference, all_games=all_games,
-        remaining_games=remaining_games, fixed_standings=fixed_standings,
-        contenders=all_contenders,
-    )
+        # team -> [(opponent, points expression)]
+        self._results: dict[str, list[tuple[str, Any]]] = {t: [] for t in self._teams}
+        self.num_games = 0
+        self._add_games(all_games, cutoff_week)
 
-    # Precompute H2H between division rivals
-    h2h_decided: dict[tuple[str, str], bool] = {}
-    for i, t_a in enumerate(div_teams):
-        for t_b in div_teams[i + 1:]:
-            wins_a = wins_b = 0
-            future_h2h = 0
-            for g in all_games:
-                if not ((g.home_team == t_a and g.away_team == t_b) or
-                        (g.home_team == t_b and g.away_team == t_a)):
-                    continue
-                if g.week > cutoff_week:
-                    future_h2h += 1
-                    continue
-                if g.home_score is None or g.away_score is None:
-                    continue
-                if g.home_score > g.away_score:
-                    if g.home_team == t_a:
-                        wins_a += 1
-                    else:
-                        wins_b += 1
-                elif g.away_score > g.home_score:
-                    if g.away_team == t_a:
-                        wins_a += 1
-                    else:
-                        wins_b += 1
-            if future_h2h == 0 and wins_a != wins_b:
-                if wins_a > wins_b:
-                    h2h_decided[(t_a, t_b)] = True
-                    h2h_decided[(t_b, t_a)] = False
-                else:
-                    h2h_decided[(t_a, t_b)] = False
-                    h2h_decided[(t_b, t_a)] = True
+        self._points = {t: self._record(t, None) for t in self._teams}
+        self._conference = {t: self._record(t, set(self._teams)) for t in self._teams}
 
-    # Constraint: at least one rival beats or ties the target in wins,
-    # accounting for H2H advantage (rival needs strictly more wins if target
-    # leads H2H, otherwise >= is enough to potentially win division)
-    target_wins = team_record_vars[team][0]
-    rival_can_win = []
+        self._tied: dict[tuple[str, str], Any] = {}
+        self._above: dict[tuple[str, str], Any] = {}
+        self._add_record_comparisons()
 
-    for rival in div_rivals:
-        if rival not in team_record_vars:
-            continue
-        rival_wins = team_record_vars[rival][0]
-        rival_beats = model.new_bool_var(f"div_rival_beats_{rival}")
+        # _place[team][i]: team finishes in place i (0 = champion) of its division
+        self._place: dict[str, list[Any]] = {}
+        for members in self._divisions.values():
+            self._add_division_order(members)
 
-        # If target leads H2H → rival needs strictly more wins to win division
-        target_leads_h2h = h2h_decided.get((team, rival), False)
-        if target_leads_h2h:
-            model.add(rival_wins >= target_wins + 1).only_enforce_if(rival_beats)
-            model.add(rival_wins <= target_wins).only_enforce_if(rival_beats.negated())
+        self._may_outrank: dict[tuple[str, str], Any] = {}
+        self._wins_two_way_tie: dict[tuple[str, str], Any] = {}
+        self._add_conference_tiebreakers()
+
+        champions = {t: self._place[t][0] for t in self._teams}
+        top_division = [self.model.new_bool_var(f"top_{d}") for d in self._divisions]
+        self._top_seed = self._add_pick(champions, dict(zip(self._divisions, top_division)))
+        self._wild_cards = self._add_wild_cards()
+
+    # --- Questions -------------------------------------------------------
+
+    def require_playoffs(self, team: str, makes_it: bool) -> None:
+        ways_in = [self._place[team][0]] + [pick[team] for pick in self._wild_cards]
+        if makes_it:
+            self.model.add_bool_or(ways_in)
         else:
-            # H2H undecided or rival leads → rival just needs >= wins
-            model.add(rival_wins >= target_wins).only_enforce_if(rival_beats)
-            model.add(rival_wins <= target_wins - 1).only_enforce_if(rival_beats.negated())
+            self.model.add_bool_and([w.negated() for w in ways_in])
 
-        rival_can_win.append(rival_beats)
+    def require_not_champion(self, team: str) -> None:
+        self.model.add(self._place[team][0] == 0)
 
-    if not rival_can_win:
-        return True
+    def require_not_top_seed(self, team: str) -> None:
+        self.model.add(self._top_seed[team] == 0)
 
-    # At least one rival must beat the target
-    model.add(sum(rival_can_win) >= 1)
+    # --- Records ---------------------------------------------------------
 
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = min(config.time_limit / 4, 5.0)
-    status = solver.solve(model)
-
-    return status == cp_model.INFEASIBLE
-
-
-def _check_homefield_clinch(
-    team: str,
-    all_games: list[Game],
-    cutoff_week: int,
-    remaining_games: list[Game],
-    fixed_standings: dict[str, tuple[int, int, int]],
-    all_contenders: list[str],
-    conference: str,
-    config: CPSolverConfig,
-) -> bool:
-    """Check if a team has clinched homefield advantage (#1 seed).
-
-    Uses CP-SAT to prove whether any combination of remaining game outcomes
-    can result in another conference team (as a division champion) finishing
-    with a record that beats the target team. If INFEASIBLE → clinched #1.
-
-    The #1 seed goes to the division champion with the best overall record.
-    So the target must beat all other potential division champions.
-
-    Args:
-        team: Target team name.
-        all_games: All season games.
-        cutoff_week: Games in weeks <= cutoff are fixed.
-        remaining_games: Remaining games to be decided.
-        fixed_standings: Dict mapping team name to (wins, losses, ties).
-        all_contenders: All contender team names.
-        conference: Team's conference.
-        config: Solver configuration.
-
-    Returns:
-        True if the team has clinched homefield advantage, False otherwise.
-    """
-    if not ORTOOLS_AVAILABLE:
-        return False
-
-    # Quick arithmetic check first
-    team_min_wins = fixed_standings.get(team, (0, 0, 0))[0]
-    for t in all_contenders:
-        if t == team:
-            continue
-        t_fixed_wins = fixed_standings.get(t, (0, 0, 0))[0]
-        t_remaining = sum(
-            1 for g in remaining_games
-            if g.home_team == t or g.away_team == t
-        )
-        if t_fixed_wins + t_remaining >= team_min_wins:
-            # At least one rival can potentially tie or beat → need solver
-            break
-    else:
-        # No rival can reach team's min wins → clinched
-        return True
-
-    # --- CP-SAT approach: can any other division champion beat target? ---
-    # Build model
-    model, game_outcome_vars, team_record_vars = _build_ranking_model(
-        team=team, conference=conference, all_games=all_games,
-        remaining_games=remaining_games, fixed_standings=fixed_standings,
-        contenders=all_contenders,
-    )
-
-    target_wins = team_record_vars[team][0]
-
-    # For each other team: "rival is a division champion AND has wins >= target"
-    # Group contenders by division
-    from src.nfl_teams import NFL_TEAMS
-    team_div_info = get_team_division(team)
-    team_div = team_div_info[1] if team_div_info else None
-
-    div_groups: dict[str, list[str]] = {}
-    for t in all_contenders:
-        if t == team:
-            continue
-        t_div_info = get_team_division(t)
-        if not t_div_info:
-            continue
-        _, t_div = t_div_info
-        if t_div == team_div:
-            continue  # Same division as target — can't both be div champs
-        if t_div not in div_groups:
-            div_groups[t_div] = []
-        div_groups[t_div].append(t)
-
-    if not div_groups:
-        return True
-
-    # For each rival division, model whether its champion can beat target
-    any_rival_champ_beats = []
-
-    for div_name, div_members in div_groups.items():
-        # For each member of this division in contenders, create
-        # "is_champ_and_beats_target" indicator
-        for rival in div_members:
-            if rival not in team_record_vars:
+    def _add_games(self, all_games: list[Game], cutoff_week: int) -> None:
+        for game in all_games:
+            home, away = game.home_team, game.away_team
+            if home not in self._results and away not in self._results:
                 continue
-            rival_wins = team_record_vars[rival][0]
-
-            # Simplified: rival beats target if rival_wins >= target_wins
-            # (conservative — at equal wins, tiebreaker could go either way)
-            beats_target = model.new_bool_var(f"hf_beats_{rival}")
-            model.add(rival_wins >= target_wins).only_enforce_if(beats_target)
-            model.add(rival_wins <= target_wins - 1).only_enforce_if(beats_target.negated())
-
-            any_rival_champ_beats.append(beats_target)
-
-    if not any_rival_champ_beats:
-        return True
-
-    # At least one rival must beat target
-    model.add(sum(any_rival_champ_beats) >= 1)
-
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = min(config.time_limit / 4, 5.0)
-    status = solver.solve(model)
-
-    return status == cp_model.INFEASIBLE
-
-
-def _enrich_clinch_result(
-    result: CPSolverResult,
-    team: str,
-    all_games: list[Game],
-    cutoff_week: int,
-    remaining_games: list[Game],
-    fixed_standings: dict[str, tuple[int, int, int]],
-    all_contenders: list[str],
-    conference: str,
-    config: CPSolverConfig,
-) -> CPSolverResult:
-    """Enrich a clinch result with division and homefield status.
-
-    Only runs additional checks if the team has already clinched a playoff spot.
-
-    Args:
-        result: The base CPSolverResult (must have clinched=True).
-        team: Target team name.
-        all_games: All season games.
-        cutoff_week: Games in weeks <= cutoff are fixed.
-        remaining_games: Remaining games to be decided.
-        fixed_standings: Dict mapping team to (wins, losses, ties).
-        all_contenders: All contender team names.
-        conference: Team's conference.
-        config: Solver configuration.
-
-    Returns:
-        The result with clinched_division and clinched_homefield set.
-    """
-    if not result.clinched:
-        return result
-
-    result.clinched_division = _check_division_clinch(
-        team, all_games, cutoff_week, remaining_games,
-        fixed_standings, all_contenders, conference, config,
-    )
-
-    if result.clinched_division:
-        result.clinched_homefield = _check_homefield_clinch(
-            team, all_games, cutoff_week, remaining_games,
-            fixed_standings, all_contenders, conference, config,
-        )
-
-    return result
-
-
-def _generate_record_bounds(
-    team: str,
-    team_remaining_games: list[Game],
-    fixed_wins: int,
-    fixed_losses: int,
-    fixed_ties: int,
-) -> list[tuple[int, int, int]]:
-    """Generate all possible (total_wins, total_losses, total_ties) records.
-
-    Enumerates every valid (wins_added, losses_added, ties_added) distribution
-    from the team's remaining games where wins_added + losses_added + ties_added = N,
-    then adds each to the fixed record to produce total records.
-
-    With N remaining games, produces (N+1)(N+2)/2 distinct records.
-
-    Args:
-        team: Team name (used for logging/debugging context).
-        team_remaining_games: Games in weeks > cutoff_week where the team
-            participates (as home or away).
-        fixed_wins: Wins from games in weeks <= cutoff_week.
-        fixed_losses: Losses from games in weeks <= cutoff_week.
-        fixed_ties: Ties from games in weeks <= cutoff_week.
-
-    Returns:
-        List of (wins, losses, ties) tuples representing all possible
-        final records for the team.
-    """
-    n = len(team_remaining_games)
-    records: list[tuple[int, int, int]] = []
-
-    for wins_added in range(n + 1):
-        for losses_added in range(n - wins_added + 1):
-            ties_added = n - wins_added - losses_added
-            records.append((
-                fixed_wins + wins_added,
-                fixed_losses + losses_added,
-                fixed_ties + ties_added,
-            ))
-
-    return records
-
-
-def _build_cpsat_model(
-    team: str,
-    conference: str,
-    target_record: tuple[int, int, int],
-    all_games: list[Game],
-    remaining_games: list[Game],
-    fixed_standings: dict[str, tuple[int, int, int]],
-    contenders: list[str],
-) -> tuple[Any, dict[str, Any], dict[str, tuple[Any, Any, Any]]]:
-    """Build a CP-SAT model for the given target record.
-
-    Creates integer variables for each remaining game outcome and links
-    them to per-team win/loss/tie totals via Boolean decomposition.
-
-    Variables:
-    - One IntVar per remaining game with domain {0, 1, 2}
-      (0=home_win, 1=away_win, 2=tie)
-    - BoolVars for decomposing each game outcome into win/loss/tie indicators
-    - IntVars for each contender team's total wins, losses, ties
-
-    Constraints:
-    - Win/loss/tie arithmetic: team_wins = fixed_wins + sum(game_outcomes where team wins)
-    - Record consistency: W + L + T = 17 for each team
-    - Target team record: force target team's record to the specified values
-    - Simple dominance bounds: if a team can't reach 7th place by wins alone, prune
-
-    Args:
-        team: Target team name.
-        conference: Conference of the target team ("AFC" or "NFC").
-        target_record: (wins, losses, ties) to force for the target team.
-        all_games: All season games.
-        remaining_games: Games in weeks > cutoff (outcomes to be decided).
-        fixed_standings: Dict mapping team name to (wins, losses, ties) from
-            games in weeks <= cutoff.
-        contenders: List of same-conference team names to model (includes
-            target team).
-
-    Returns:
-        Tuple of (model, game_outcome_vars, team_record_vars) where:
-        - model: The CpModel instance with all constraints added.
-        - game_outcome_vars: Dict mapping game_id to the IntVar for that game.
-        - team_record_vars: Dict mapping team name to (wins_var, losses_var, ties_var).
-    """
-    if not ORTOOLS_AVAILABLE:
-        raise RuntimeError("OR-Tools is not installed.")
-
-    model = cp_model.CpModel()
-
-    # --- Game outcome variables ---
-    # One IntVar per remaining game: 0=home_win, 1=away_win, 2=tie
-    game_outcome_vars: dict[str, Any] = {}
-    for game in remaining_games:
-        var = model.new_int_var(0, 2, f"game_{game.game_id}")
-        game_outcome_vars[game.game_id] = var
-
-    # --- Boolean decomposition for each game ---
-    # For each game, create 3 BoolVars: home_wins, away_wins, is_tie
-    # These are linked to the outcome IntVar via channeling constraints.
-    game_home_wins: dict[str, Any] = {}
-    game_away_wins: dict[str, Any] = {}
-    game_ties: dict[str, Any] = {}
-
-    for game in remaining_games:
-        gid = game.game_id
-        outcome_var = game_outcome_vars[gid]
-
-        hw = model.new_bool_var(f"hw_{gid}")
-        aw = model.new_bool_var(f"aw_{gid}")
-        tie = model.new_bool_var(f"tie_{gid}")
-
-        # Exactly one of the three outcomes must be true
-        model.add(hw + aw + tie == 1)
-
-        # Channel: outcome_var == 0 iff home wins
-        model.add(outcome_var == 0).only_enforce_if(hw)
-        model.add(outcome_var != 0).only_enforce_if(hw.negated())
-
-        # Channel: outcome_var == 1 iff away wins
-        model.add(outcome_var == 1).only_enforce_if(aw)
-        model.add(outcome_var != 1).only_enforce_if(aw.negated())
-
-        # Channel: outcome_var == 2 iff tie
-        model.add(outcome_var == 2).only_enforce_if(tie)
-        model.add(outcome_var != 2).only_enforce_if(tie.negated())
-
-        game_home_wins[gid] = hw
-        game_away_wins[gid] = aw
-        game_ties[gid] = tie
-
-    # --- Build per-team game participation indices ---
-    # For each contender, find remaining games where they are home or away
-    contenders_set = set(contenders)
-    team_home_games: dict[str, list[str]] = {t: [] for t in contenders}
-    team_away_games: dict[str, list[str]] = {t: [] for t in contenders}
-
-    for game in remaining_games:
-        if game.home_team in contenders_set:
-            team_home_games[game.home_team].append(game.game_id)
-        if game.away_team in contenders_set:
-            team_away_games[game.away_team].append(game.game_id)
-
-    # --- Team record variables and arithmetic constraints ---
-    team_record_vars: dict[str, tuple[Any, Any, Any]] = {}
-
-    for t in contenders:
-        fw, fl, ft = fixed_standings.get(t, (0, 0, 0))
-
-        # Count remaining games for this team
-        remaining_home_gids = team_home_games[t]
-        remaining_away_gids = team_away_games[t]
-        n_remaining = len(remaining_home_gids) + len(remaining_away_gids)
-
-        # Upper bounds for total record
-        max_wins = fw + n_remaining
-        max_losses = fl + n_remaining
-        max_ties = ft + n_remaining
-
-        # Create IntVars for total wins, losses, ties
-        wins_var = model.new_int_var(fw, max_wins, f"wins_{t}")
-        losses_var = model.new_int_var(fl, max_losses, f"losses_{t}")
-        ties_var = model.new_int_var(ft, max_ties, f"ties_{t}")
-
-        # Wins = fixed_wins + games where team wins
-        # Team wins when: home and outcome==0, or away and outcome==1
-        win_bools: list[Any] = []
-        for gid in remaining_home_gids:
-            win_bools.append(game_home_wins[gid])
-        for gid in remaining_away_gids:
-            win_bools.append(game_away_wins[gid])
-
-        if win_bools:
-            model.add(wins_var == fw + sum(win_bools))
-        else:
-            model.add(wins_var == fw)
-
-        # Losses = fixed_losses + games where team loses
-        # Team loses when: home and outcome==1, or away and outcome==0
-        loss_bools: list[Any] = []
-        for gid in remaining_home_gids:
-            loss_bools.append(game_away_wins[gid])
-        for gid in remaining_away_gids:
-            loss_bools.append(game_home_wins[gid])
-
-        if loss_bools:
-            model.add(losses_var == fl + sum(loss_bools))
-        else:
-            model.add(losses_var == fl)
-
-        # Ties = fixed_ties + games where team participates and result is tie
-        tie_bools: list[Any] = []
-        for gid in remaining_home_gids:
-            tie_bools.append(game_ties[gid])
-        for gid in remaining_away_gids:
-            tie_bools.append(game_ties[gid])
-
-        if tie_bools:
-            model.add(ties_var == ft + sum(tie_bools))
-        else:
-            model.add(ties_var == ft)
-
-        team_record_vars[t] = (wins_var, losses_var, ties_var)
-
-    # --- Force target team's record to the specified target_record ---
-    if team in team_record_vars:
-        target_w, target_l, target_t = target_record
-        tw_var, tl_var, tt_var = team_record_vars[team]
-        model.add(tw_var == target_w)
-        model.add(tl_var == target_l)
-        model.add(tt_var == target_t)
-
-    # --- Simple dominance bounds: prune teams that can't reach 7th place ---
-    # Compute minimum possible wins for each contender (just their fixed wins)
-    # and maximum possible wins (fixed_wins + remaining_games for that team).
-    # If a team's max wins is less than the 7th-highest min wins, they cannot
-    # possibly finish 7th, so we can add an upper bound on their wins that
-    # tightens the model.
-    min_wins_list: list[tuple[str, int]] = []
-    max_wins_map: dict[str, int] = {}
-
-    for t in contenders:
-        fw, fl, ft_val = fixed_standings.get(t, (0, 0, 0))
-        n_remaining = len(team_home_games[t]) + len(team_away_games[t])
-        min_wins_list.append((t, fw))
-        max_wins_map[t] = fw + n_remaining
-
-    # Sort by min_wins descending to find the 7th-highest
-    min_wins_list.sort(key=lambda x: -x[1])
-
-    if len(min_wins_list) >= 7:
-        seventh_min_wins = min_wins_list[6][1]
-
-        # For any team whose max possible wins < seventh_min_wins,
-        # they cannot possibly reach 7th place. We can tighten the model
-        # by adding a constraint that eliminates impossible branches early.
-        for t in contenders:
-            if max_wins_map[t] < seventh_min_wins and t in team_record_vars:
-                # This team cannot possibly finish in the top 7 by wins alone.
-                # Add an explicit upper bound on their wins var (already limited
-                # by domain, but adding it as a constraint helps propagation).
-                tw_var, _, _ = team_record_vars[t]
-                model.add(tw_var <= max_wins_map[t])
-
-    return (model, game_outcome_vars, team_record_vars)
-
-
-if ORTOOLS_AVAILABLE:
-  _CpSolverSolutionCallback = cp_model.CpSolverSolutionCallback
-else:
-  _CpSolverSolutionCallback = object
-
-
-class PlayoffValidator(_CpSolverSolutionCallback):
-    """CP-SAT solution callback that validates playoff brackets.
-
-    For each feasible assignment found by CP-SAT, this callback:
-    1. Extracts the game outcomes from variable assignments
-    2. Calls compute_standings + determine_playoff_bracket
-    3. Checks if the target team is in/out of the bracket
-    4. Records the result for the solver's final determination
-    """
-
-    def __init__(
+            if _is_open(game, cutoff_week):
+                home_win, away_win, tie = (
+                    self.model.new_bool_var(f"{kind}_{game.game_id}")
+                    for kind in ("home", "away", "tie")
+                )
+                self.model.add_exactly_one(home_win, away_win, tie)
+                home_points: Any = 2 * home_win + tie
+                away_points: Any = 2 * away_win + tie
+                self.num_games += 1
+            elif game.home_score is None or game.away_score is None:
+                continue
+            else:
+                margin = game.home_score - game.away_score
+                home_points = 1 + (margin > 0) - (margin < 0)
+                away_points = 2 - home_points
+            if home in self._results:
+                self._results[home].append((away, home_points))
+            if away in self._results:
+                self._results[away].append((home, away_points))
+
+    def _record(self, team: str, opponents: set[str] | None) -> tuple[Any, int]:
+        """(points, games) of a team, optionally only against some opponents."""
+        results = [p for opp, p in self._results[team] if opponents is None or opp in opponents]
+        points = self.model.new_int_var(0, 2 * len(results), "")
+        self.model.add(points == sum(results))
+        # A team without games counts as 0%, as in the standings engine
+        return points, max(len(results), 1)
+
+    def _common_opponents(self, teams: list[str]) -> set[str]:
+        opponent_sets = [{opp for opp, _ in self._results[t]} for t in teams]
+        return set.intersection(*opponent_sets) - set(teams)
+
+    def _add_record_comparisons(self) -> None:
+        for a, b in combinations(self._teams, 2):
+            (pa, na), (pb, nb) = self._points[a], self._points[b]
+            above, below, tied = (self.model.new_bool_var("") for _ in range(3))
+            self.model.add_exactly_one(above, below, tied)
+            self.model.add(pa * nb > pb * na).only_enforce_if(above)
+            self.model.add(pa * nb < pb * na).only_enforce_if(below)
+            self.model.add(pa * nb == pb * na).only_enforce_if(tied)
+            self._above[a, b], self._above[b, a] = above, below
+            self._tied[a, b] = self._tied[b, a] = tied
+
+    def _require_tiebreak_win(
         self,
         team: str,
-        all_games: list[Game],
-        remaining_games: list[Game],
-        game_outcome_vars: dict[str, Any],
-        search_for_miss: bool,
+        rivals: list[str],
+        steps: list[dict[str, tuple[Any, int]]],
+        conditions: list[Any],
     ) -> None:
-        """Initialize the PlayoffValidator callback.
+        """If conditions hold, team must survive steps against tied rivals.
+
+        At the first step that separates anyone, team has to be (one of) the
+        best. With several rivals the rest of the procedure after a partial
+        separation is left open, which keeps this a relaxation.
+        """
+        active = list(conditions)
+        for step in steps:
+            points, games = step[team]
+            all_level = self.model.new_bool_var("")
+            separated = [all_level]
+            for rival in rivals:
+                rival_points, rival_games = step[rival]
+                mine, theirs = points * rival_games, rival_points * games
+                self.model.add(mine >= theirs).only_enforce_if(active)
+                self.model.add(mine == theirs).only_enforce_if(all_level)
+                better = self.model.new_bool_var("")
+                self.model.add(mine > theirs).only_enforce_if(better)
+                separated.append(better)
+            self.model.add_bool_or(separated).only_enforce_if(active)
+            active.append(all_level)
+
+    def _head_to_head(self, teams: list[str]) -> dict[str, tuple[Any, int]] | None:
+        """Head-to-head records, or None unless all the teams play each other."""
+        for a, b in combinations(teams, 2):
+            if not any(opp == b for opp, _ in self._results[a]):
+                return None
+        return {t: self._record(t, set(teams)) for t in teams}
+
+    # --- Division order --------------------------------------------------
+
+    def _add_division_order(self, members: list[str]) -> None:
+        model = self.model
+        size = len(members)
+        place = {t: [model.new_bool_var(f"place{i}_{t}") for i in range(size)] for t in members}
+        for t in members:
+            model.add_exactly_one(place[t])
+        for i in range(size):
+            model.add_exactly_one(place[t][i] for t in members)
+        self._place.update(place)
+
+        ahead: dict[tuple[str, str], Any] = {}
+        for a, b in combinations(members, 2):
+            a_first = model.new_bool_var("")
+            place_a = sum(i * v for i, v in enumerate(place[a]))
+            place_b = sum(i * v for i, v in enumerate(place[b]))
+            model.add(place_a < place_b).only_enforce_if(a_first)
+            model.add(place_a > place_b).only_enforce_if(a_first.negated())
+            ahead[a, b], ahead[b, a] = a_first, a_first.negated()
+
+        division = set(members)
+        division_record = {t: self._record(t, division) for t in members}
+
+        for team in members:
+            rivals = [t for t in members if t != team]
+            # beats_tied[r]: r is level with team on record but placed behind it
+            beats_tied = {}
+            for rival in rivals:
+                model.add_implication(ahead[team, rival], self._above[rival, team].negated())
+                both = model.new_bool_var("")
+                model.add_bool_and(ahead[team, rival], self._tied[team, rival]).only_enforce_if(both)
+                model.add_bool_or(
+                    ahead[team, rival].negated(), self._tied[team, rival].negated(), both
+                )
+                beats_tied[rival] = both
+
+            # The tiebreakers depend on exactly who is tied, so handle each
+            # possible group of tied rivals separately.
+            for count in range(1, len(rivals) + 1):
+                for group in combinations(rivals, count):
+                    tied_teams = [team, *group]
+                    steps = []
+                    head_to_head = self._head_to_head(tied_teams)
+                    if head_to_head:
+                        steps.append(head_to_head)
+                    steps.append({t: division_record[t] for t in tied_teams})
+                    common = self._common_opponents(tied_teams)
+                    if common:
+                        steps.append({t: self._record(t, common) for t in tied_teams})
+                    steps.append({t: self._conference[t] for t in tied_teams})
+                    exactly_this_group = [
+                        beats_tied[r] if r in group else beats_tied[r].negated() for r in rivals
+                    ]
+                    self._require_tiebreak_win(team, list(group), steps, exactly_this_group)
+
+    # --- Conference comparisons ------------------------------------------
+
+    def _add_conference_tiebreakers(self) -> None:
+        """Conditions for picking one team over another from another division."""
+        model = self.model
+        for a in self._teams:
+            for b in self._teams:
+                if self._division_of[a] == self._division_of[b]:
+                    continue
+                head_to_head = self._head_to_head([a, b])
+
+                # In a tie of any size, a can only be picked over b if it has
+                # at least b's conference record, or beat b: before the
+                # conference-record step a team only drops out by losing to
+                # every team still tied, which includes the eventual pick.
+                reasons = [self._above[a, b]]
+                better_conference = model.new_bool_var("")
+                (pa, na), (pb, nb) = self._conference[a], self._conference[b]
+                model.add(pa * nb >= pb * na).only_enforce_if(better_conference)
+                reasons.append(better_conference)
+                if head_to_head:
+                    beat = model.new_bool_var("")
+                    model.add(
+                        head_to_head[a][0] > head_to_head[b][0]
+                    ).only_enforce_if(beat)
+                    reasons.append(beat)
+                may_outrank = model.new_bool_var("")
+                model.add_implication(may_outrank, self._above[b, a].negated())
+                model.add_bool_or(reasons).only_enforce_if(may_outrank)
+                self._may_outrank[a, b] = may_outrank
+
+                # With only these two tied, the steps apply in strict order.
+                steps = [head_to_head] if head_to_head else []
+                steps.append({t: self._conference[t] for t in (a, b)})
+                common = self._common_opponents([a, b])
+                if len(common) >= _MIN_COMMON_OPPONENTS:
+                    steps.append({t: self._record(t, common) for t in (a, b)})
+                wins_tie = model.new_bool_var("")
+                self._require_tiebreak_win(a, [b], steps, [wins_tie])
+                self._wins_two_way_tie[a, b] = wins_tie
+
+    def _add_pick(self, leaders: dict[str, Any], picked_division: dict[str, Any]) -> dict[str, Any]:
+        """Pick the best of the division leaders (exactly one per division).
 
         Args:
-            team: Target team name.
-            all_games: All games in the season (the complete list, so we
-                can build full standings).
-            remaining_games: The remaining games (whose outcomes we're varying).
-            game_outcome_vars: Dict mapping game_id to CP-SAT IntVar.
-            search_for_miss: If True, we're looking for an assignment where
-                team MISSES playoffs (clinch check). If False, looking for
-                team MAKES playoffs (elimination check).
+            leaders: team -> literal "is its division's leader for this pick".
+            picked_division: division -> literal "the pick comes from here".
+
+        Returns:
+            team -> literal "is the pick".
         """
-        super().__init__()
-        self._team = team
-        self._all_games = all_games
-        self._remaining_games = remaining_games
-        self._game_outcome_vars = game_outcome_vars
-        self._search_for_miss = search_for_miss
-        self._conference = get_team_conference(team)
+        model = self.model
+        model.add_exactly_one(picked_division.values())
+        picks = {}
+        for t in self._teams:
+            from_division = picked_division[self._division_of[t]]
+            pick = model.new_bool_var("")
+            model.add_implication(pick, leaders[t])
+            model.add_implication(pick, from_division)
+            model.add_bool_or(leaders[t].negated(), from_division.negated(), pick)
+            picks[t] = pick
 
-        # Build lookup from game_id to Game for remaining games
-        self._remaining_game_lookup: dict[str, Game] = {
-            g.game_id: g for g in remaining_games
-        }
+        # level[d]: division d's leader has the same record as the pick
+        level = {d: model.new_bool_var("") for d in self._divisions}
+        for a in self._teams:
+            for b in self._teams:
+                div_a, div_b = self._division_of[a], self._division_of[b]
+                if div_a == div_b:
+                    continue
+                compared = [picks[a], leaders[b]]
+                tied = self._tied[a, b]
+                model.add_bool_and(self._may_outrank[a, b]).only_enforce_if(compared)
+                model.add_bool_and(level[div_b]).only_enforce_if([*compared, tied])
+                model.add_bool_and(level[div_b].negated()).only_enforce_if(
+                    [*compared, tied.negated()]
+                )
+                nobody_else = [
+                    level[d].negated() for d in self._divisions if d not in (div_a, div_b)
+                ]
+                model.add_bool_and(self._wins_two_way_tie[a, b]).only_enforce_if(
+                    [*compared, tied, *nobody_else]
+                )
+        return picks
 
-        # Result: whether a witness/counter-example was found
-        self.found: bool = False
+    def _add_wild_cards(self) -> list[dict[str, Any]]:
+        """Three successive picks among the best team left in each division."""
+        model = self.model
+        # next_place[d][i]: the best team left in division d finished in place i
+        next_place = {}
+        for d, members in self._divisions.items():
+            next_place[d] = [model.new_constant(int(i == 1)) for i in range(len(members))]
 
-    def on_solution_callback(self) -> None:
-        """Called by CP-SAT for each feasible solution.
+        picks = []
+        for _ in range(3):
+            leaders = {}
+            for d, members in self._divisions.items():
+                for t in members:
+                    leaders[t] = model.new_bool_var("")
+                    for i, is_next in enumerate(next_place[d]):
+                        place = self._place[t][i]
+                        model.add_bool_or(is_next.negated(), place.negated(), leaders[t])
+                        model.add_bool_or(is_next.negated(), place, leaders[t].negated())
+            picked_division = {d: model.new_bool_var("") for d in self._divisions}
+            picks.append(self._add_pick(leaders, picked_division))
 
-        Extracts game outcomes, builds standings, checks playoff bracket,
-        and stops search if the desired condition is met.
-        """
-        try:
-            # Build simulated outcomes from CP-SAT variable assignments
-            simulated_outcomes: list[tuple[str, str | None, bool]] = []
-
-            for game_id, var in self._game_outcome_vars.items():
-                outcome_value = self.value(var)
-                game = self._remaining_game_lookup[game_id]
-
-                if outcome_value == 0:
-                    # Home win
-                    simulated_outcomes.append(
-                        (game_id, game.home_team, False)
-                    )
-                elif outcome_value == 1:
-                    # Away win
-                    simulated_outcomes.append(
-                        (game_id, game.away_team, False)
-                    )
-                elif outcome_value == 2:
-                    # Tie — winning_team can be either; is_tie=True
-                    simulated_outcomes.append(
-                        (game_id, game.home_team, True)
-                    )
-
-            # Compute standings with these simulated outcomes
-            standings = compute_standings(
-                self._all_games, simulated_outcomes=simulated_outcomes
-            )
-
-            # Determine the playoff bracket with simulated outcomes for tiebreaker
-            bracket = determine_playoff_bracket(
-                standings,
-                all_games=self._all_games,
-                simulated_game_ids=set(gid for gid, _, _ in simulated_outcomes),
-                simulated_outcomes=simulated_outcomes,
-            )
-
-            # Get the seeds for the target team's conference
-            if self._conference == "AFC":
-                conference_seeds = bracket.afc_seeds
-            else:
-                conference_seeds = bracket.nfc_seeds
-
-            # Check if the target team is in the bracket
-            team_in_bracket = any(
-                s.team == self._team for s in conference_seeds
-            )
-
-            if self._search_for_miss and not team_in_bracket:
-                # Clinch check: found an assignment where team misses playoffs
-                self.found = True
-                self.stop_search()
-            elif not self._search_for_miss and team_in_bracket:
-                # Elimination check: found an assignment where team makes playoffs
-                self.found = True
-                self.stop_search()
-
-        except Exception as e:
-            # Handle exceptions from the standings engine gracefully —
-            # log the error and continue searching
-            logger.warning(
-                "PlayoffValidator: standings engine raised an exception "
-                "for team '%s': %s",
-                self._team,
-                e,
-            )
+            following = {}
+            for d, members in self._divisions.items():
+                size = len(members)
+                following[d] = [model.new_bool_var("") for _ in range(size)]
+                model.add_at_most_one(following[d])
+                for i, is_next in enumerate(next_place[d]):
+                    picked = picked_division[d]
+                    model.add_bool_or(is_next.negated(), picked, following[d][i])
+                    if i + 1 < size:
+                        model.add_bool_or(
+                            is_next.negated(), picked.negated(), following[d][i + 1]
+                        )
+            next_place = following
+        return picks
 
 
-def _build_ranking_model(
-    team: str,
-    conference: str,
-    all_games: list[Game],
-    remaining_games: list[Game],
-    fixed_standings: dict[str, tuple[int, int, int]],
-    contenders: list[str],
-) -> tuple[Any, dict[str, Any], dict[str, tuple[Any, Any, Any]]]:
-    """Build a CP-SAT model WITHOUT forcing the target team's record.
+@dataclass
+class _Counterexamples:
+    """Claims about a team refuted by an actual simulated final table."""
 
-    Same as _build_cpsat_model but without the target_record constraint,
-    allowing the solver to explore all possible final records for the target.
+    makes_playoffs: bool = False
+    misses_playoffs: bool = False
+    misses_division: bool = False
+    misses_top_seed: bool = False
 
-    Returns:
-        Tuple of (model, game_outcome_vars, team_record_vars).
+
+def _find_counterexamples(
+    team: str, conference: str, all_games: list[Game], cutoff_week: int
+) -> _Counterexamples:
+    """Look for final tables that rule out a clinch or elimination.
+
+    Plays out the season with the team winning (then losing) all its open
+    games and everything else following a random power ranking, and runs the
+    real standings engine on the result. This settles most teams without any
+    solving, and ensures no status is reported that a table found here
+    contradicts. The random source is seeded, so results are reproducible.
     """
-    if not ORTOOLS_AVAILABLE:
-        raise RuntimeError("OR-Tools is not installed.")
+    found = _Counterexamples()
+    rng = random.Random(f"{team}-{cutoff_week}")
+    open_games = [g for g in all_games if _is_open(g, cutoff_week)]
+    # Drop any result an open game already has, so tiebreakers can't see it
+    games = [
+        replace(
+            g, status=GameStatus.SCHEDULED,
+            home_score=None, away_score=None, home_points=None, away_points=None,
+        ) if _is_open(g, cutoff_week) else g
+        for g in all_games
+    ]
 
-    model = cp_model.CpModel()
+    def final_seed(wins_out: bool) -> int | None:
+        power = {t: rng.random() for t in ALL_TEAMS}
+        power[team] = 2.0 if wins_out else -1.0
+        outcomes = [
+            (
+                g.game_id,
+                max(g.home_team, g.away_team, key=lambda t: power.get(t, 0.0)),
+                False,
+            )
+            for g in open_games
+        ]
+        bracket = determine_playoff_bracket(
+            compute_standings(games, simulated_outcomes=outcomes),
+            all_games=games, simulated_outcomes=outcomes, rng=rng,
+        )
+        seeds = bracket.afc_seeds if conference == "AFC" else bracket.nfc_seeds
+        return next((s.seed for s in seeds if s.team == team), None)
 
-    game_outcome_vars: dict[str, Any] = {}
-    for game in remaining_games:
-        var = model.new_int_var(0, 2, f"game_{game.game_id}")
-        game_outcome_vars[game.game_id] = var
-
-    game_home_wins: dict[str, Any] = {}
-    game_away_wins: dict[str, Any] = {}
-    game_ties: dict[str, Any] = {}
-
-    for game in remaining_games:
-        gid = game.game_id
-        outcome_var = game_outcome_vars[gid]
-
-        hw = model.new_bool_var(f"hw_{gid}")
-        aw = model.new_bool_var(f"aw_{gid}")
-        tie = model.new_bool_var(f"tie_{gid}")
-
-        model.add(hw + aw + tie == 1)
-        model.add(outcome_var == 0).only_enforce_if(hw)
-        model.add(outcome_var != 0).only_enforce_if(hw.negated())
-        model.add(outcome_var == 1).only_enforce_if(aw)
-        model.add(outcome_var != 1).only_enforce_if(aw.negated())
-        model.add(outcome_var == 2).only_enforce_if(tie)
-        model.add(outcome_var != 2).only_enforce_if(tie.negated())
-
-        game_home_wins[gid] = hw
-        game_away_wins[gid] = aw
-        game_ties[gid] = tie
-
-    contenders_set = set(contenders)
-    team_home_games: dict[str, list[str]] = {t: [] for t in contenders}
-    team_away_games: dict[str, list[str]] = {t: [] for t in contenders}
-
-    for game in remaining_games:
-        if game.home_team in contenders_set:
-            team_home_games[game.home_team].append(game.game_id)
-        if game.away_team in contenders_set:
-            team_away_games[game.away_team].append(game.game_id)
-
-    team_record_vars: dict[str, tuple[Any, Any, Any]] = {}
-
-    for t in contenders:
-        fw, fl, ft = fixed_standings.get(t, (0, 0, 0))
-        remaining_home_gids = team_home_games[t]
-        remaining_away_gids = team_away_games[t]
-        n_remaining = len(remaining_home_gids) + len(remaining_away_gids)
-
-        max_wins = fw + n_remaining
-        max_losses = fl + n_remaining
-        max_ties = ft + n_remaining
-
-        wins_var = model.new_int_var(fw, max_wins, f"wins_{t}")
-        losses_var = model.new_int_var(fl, max_losses, f"losses_{t}")
-        ties_var = model.new_int_var(ft, max_ties, f"ties_{t}")
-
-        win_bools: list[Any] = []
-        for gid in remaining_home_gids:
-            win_bools.append(game_home_wins[gid])
-        for gid in remaining_away_gids:
-            win_bools.append(game_away_wins[gid])
-
-        if win_bools:
-            model.add(wins_var == fw + sum(win_bools))
-        else:
-            model.add(wins_var == fw)
-
-        loss_bools: list[Any] = []
-        for gid in remaining_home_gids:
-            loss_bools.append(game_away_wins[gid])
-        for gid in remaining_away_gids:
-            loss_bools.append(game_home_wins[gid])
-
-        if loss_bools:
-            model.add(losses_var == fl + sum(loss_bools))
-        else:
-            model.add(losses_var == fl)
-
-        tie_bools: list[Any] = []
-        for gid in remaining_home_gids:
-            tie_bools.append(game_ties[gid])
-        for gid in remaining_away_gids:
-            tie_bools.append(game_ties[gid])
-
-        if tie_bools:
-            model.add(ties_var == ft + sum(tie_bools))
-        else:
-            model.add(ties_var == ft)
-
-        team_record_vars[t] = (wins_var, losses_var, ties_var)
-
-    return (model, game_outcome_vars, team_record_vars)
+    for wins_out in (True, False):
+        for _ in range(_COUNTEREXAMPLE_TRIALS):
+            seed = final_seed(wins_out)
+            found.makes_playoffs |= seed is not None
+            found.misses_playoffs |= seed is None
+            found.misses_division |= seed is None or seed > 4
+            found.misses_top_seed |= seed != 1
+            if found.makes_playoffs if wins_out else found.misses_playoffs:
+                break
+    return found
 
 
 def solve_clinch(
@@ -922,19 +523,17 @@ def solve_clinch(
 ) -> CPSolverResult:
     """Determine clinch/elimination status for a team.
 
-    Uses a pure constraint-based approach:
-    - Clinch: proves it's INFEASIBLE for 7+ other teams to finish with
-      wins >= target team's wins (accounting for shared game constraints).
-    - Elimination: proves it's INFEASIBLE for the team to finish in a
-      position where fewer than 7 others beat them.
-
-    No solution enumeration, no callbacks. Single Solve() per check.
+    Each status is a proof by contradiction on _PlayoffFieldModel: a team is
+    eliminated if "it makes the playoffs" is infeasible, has clinched if "it
+    misses the playoffs" is infeasible, and likewise for the division title
+    and the #1 seed. A claim refuted by _find_counterexamples isn't tried.
 
     Args:
         team: Team name to analyze (must be a valid NFL team name).
         all_games: All season games (list of Game objects).
-        cutoff_week: Games in weeks <= cutoff are fixed. Must be within the
-            season's actual week range, derived from all_games.
+        cutoff_week: Completed games in weeks <= cutoff are fixed, all others
+            are open. Must be within the season's actual week range, derived
+            from all_games.
         config: Solver configuration (uses defaults if None).
 
     Returns:
@@ -943,9 +542,6 @@ def solve_clinch(
     Raises:
         RuntimeError: If OR-Tools is not installed.
     """
-    from src.clinching import identify_contenders, get_relevant_games
-    from src.nfl_teams import get_team_division
-
     if not ORTOOLS_AVAILABLE:
         raise RuntimeError(
             "OR-Tools is not installed. Install with: pip install ortools>=9.9"
@@ -978,461 +574,72 @@ def solve_clinch(
         )
 
     start_time = time.perf_counter()
-
-    # --- Step 1: Partition games ---
     conference = get_team_conference(team)
-    if not conference:
-        return CPSolverResult(
-            team=team, status=ClinchStatus.ALIVE,
-            error=f"Could not determine conference for team: {team}",
-        )
+    result = CPSolverResult(team=team, status=ClinchStatus.ALIVE)
 
-    contenders = identify_contenders(team, all_games, cutoff_week)
-    all_contenders = [team] + [t for t in contenders if t != team]
+    def finish() -> CPSolverResult:
+        result.clinched = result.status == ClinchStatus.CLINCHED
+        result.eliminated = result.status == ClinchStatus.ELIMINATED
+        result.solve_time_ms = int((time.perf_counter() - start_time) * 1000)
+        return result
 
-    team_remaining_games, relevant_other_games = get_relevant_games(
-        team, all_games, cutoff_week, contenders
-    )
-    remaining_games = team_remaining_games + relevant_other_games
+    # No completed games: everything is undetermined
+    if all(_is_open(g, cutoff_week) for g in all_games):
+        return finish()
 
-    # --- Shortcut: no completed games → everything is undetermined ---
-    completed_games = [g for g in all_games if g.status == GameStatus.COMPLETED and g.week <= cutoff_week]
-    if not completed_games:
-        elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-        return CPSolverResult(
-            team=team, status=ClinchStatus.ALIVE,
-            clinched=False, eliminated=False, exhaustive=True,
-            solve_time_ms=elapsed_ms, num_variables=0,
-            record_groups_completed=0, record_groups_total=0,
-        )
-
-    # --- Shortcut: zero remaining games → just check the bracket ---
-    if len(remaining_games) == 0:
-        # All games are fixed. Compute standings and check if team is in playoffs.
-        standings = compute_standings(all_games)
-        bracket = determine_playoff_bracket(standings, all_games=all_games)
-        conf_seeds = bracket.afc_seeds if conference == "AFC" else bracket.nfc_seeds
-        team_in_bracket = any(s.team == team for s in conf_seeds)
-        elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-        if team_in_bracket:
-            # Check division champion and #1 seed from the bracket directly
-            team_standing = next((s for s in conf_seeds if s.team == team), None)
-            div_champ = team_standing.is_division_champion if team_standing else False
-            homefield = (team_standing.seed == 1) if team_standing else False
-            return CPSolverResult(
-                team=team, status=ClinchStatus.CLINCHED,
-                clinched=True, eliminated=False,
-                clinched_division=div_champ, clinched_homefield=homefield,
-                exhaustive=True,
-                solve_time_ms=elapsed_ms, num_variables=0,
-                record_groups_completed=0, record_groups_total=0,
-            )
+    # No open games in this conference: just read off the final bracket
+    if not any(
+        _is_open(g, cutoff_week)
+        and conference in (get_team_conference(g.home_team), get_team_conference(g.away_team))
+        for g in all_games
+    ):
+        bracket = determine_playoff_bracket(compute_standings(all_games), all_games=all_games)
+        seeds = bracket.afc_seeds if conference == "AFC" else bracket.nfc_seeds
+        standing = next((s for s in seeds if s.team == team), None)
+        if standing is None:
+            result.status = ClinchStatus.ELIMINATED
         else:
-            return CPSolverResult(
-                team=team, status=ClinchStatus.ELIMINATED,
-                clinched=False, eliminated=True, exhaustive=True,
-                solve_time_ms=elapsed_ms, num_variables=0,
-                record_groups_completed=0, record_groups_total=0,
-            )
+            result.status = ClinchStatus.CLINCHED
+            result.clinched_division = standing.is_division_champion
+            result.clinched_homefield = standing.seed == 1
+        return finish()
 
-    # --- Step 2: Compute fixed standings ---
-    fixed_standings: dict[str, tuple[int, int, int]] = {}
-    for t in all_contenders:
-        wins, losses, ties = 0, 0, 0
-        for game in all_games:
-            if game.week > cutoff_week:
-                continue
-            if game.home_team != t and game.away_team != t:
-                continue
-            if game.home_score is not None and game.away_score is not None:
-                if game.home_score > game.away_score:
-                    if game.home_team == t:
-                        wins += 1
-                    else:
-                        losses += 1
-                elif game.away_score > game.home_score:
-                    if game.away_team == t:
-                        wins += 1
-                    else:
-                        losses += 1
-                else:
-                    ties += 1
-            elif game.status == GameStatus.COMPLETED:
-                ties += 1
-        fixed_standings[t] = (wins, losses, ties)
+    counterexamples = _find_counterexamples(team, conference, all_games, cutoff_week)
+    timed_out = False
 
-    fixed_wins, fixed_losses, fixed_ties = fixed_standings.get(team, (0, 0, 0))
-    team_min_wins = fixed_wins
-    team_max_wins = fixed_wins + len(team_remaining_games)
+    def is_impossible(require: Callable[[_PlayoffFieldModel], None]) -> bool:
+        nonlocal timed_out
+        remaining_time = config.time_limit - (time.perf_counter() - start_time)
+        field_model = _PlayoffFieldModel(conference, all_games, cutoff_week)
+        result.num_variables = field_model.num_games
+        require(field_model)
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = max(remaining_time, 1.0)
+        status = solver.solve(field_model.model)
+        timed_out |= status == cp_model.UNKNOWN
+        return status == cp_model.INFEASIBLE
 
-    # --- Step 3: Fast arithmetic pre-checks (Tier 1 & 2) ---
-    conf_win_bounds: list[tuple[str, int, int]] = []
-    for t in all_contenders:
-        fw = fixed_standings.get(t, (0, 0, 0))[0]
-        t_remaining = sum(
-            1 for g in remaining_games
-            if g.home_team == t or g.away_team == t
+    if not counterexamples.makes_playoffs and is_impossible(
+        lambda m: m.require_playoffs(team, True)
+    ):
+        result.status = ClinchStatus.ELIMINATED
+    elif not counterexamples.misses_playoffs and is_impossible(
+        lambda m: m.require_playoffs(team, False)
+    ):
+        result.status = ClinchStatus.CLINCHED
+        result.clinched_division = not counterexamples.misses_division and is_impossible(
+            lambda m: m.require_not_champion(team)
         )
-        conf_win_bounds.append((t, fw, fw + t_remaining))
-
-    # Tier 1a: Clinch by conference-wide wins dominance
-    all_by_max = sorted(conf_win_bounds, key=lambda x: -x[2])
-    if len(all_by_max) >= 8:
-        eighth_max = all_by_max[7][2]
-        if team_min_wins > eighth_max:
-            elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-            result = CPSolverResult(
-                team=team, status=ClinchStatus.CLINCHED,
-                clinched=True, eliminated=False, exhaustive=True,
-                solve_time_ms=elapsed_ms, num_variables=0,
-                record_groups_completed=0, record_groups_total=0,
-            )
-            return _enrich_clinch_result(
-                result, team, all_games, cutoff_week, remaining_games,
-                fixed_standings, all_contenders, conference, config,
-            )
-
-    # Tier 1b: Elimination by conference-wide wins floor
-    # Only applies if team ALSO can't win their division (division winners
-    # make playoffs regardless of conference-wide wins ranking).
-    all_by_min_desc = sorted(conf_win_bounds, key=lambda x: -x[1])
-    if len(all_by_min_desc) >= 7:
-        seventh_min = all_by_min_desc[6][1]
-        if team_max_wins < seventh_min:
-            # Check if team can still win their division
-            # Look at ALL teams in the division (not just contenders)
-            can_win_division = True
-            team_div_info_elim = get_team_division(team)
-            if team_div_info_elim:
-                _, team_div_elim = team_div_info_elim
-                for t in ALL_TEAMS:
-                    if t == team or get_team_conference(t) != conference:
-                        continue
-                    t_div_info = get_team_division(t)
-                    if not t_div_info or t_div_info[1] != team_div_elim:
-                        continue
-                    # Compute this rival's min wins (fixed wins only)
-                    rival_wins = 0
-                    for g in all_games:
-                        if g.week > cutoff_week:
-                            continue
-                        if g.status != GameStatus.COMPLETED:
-                            continue
-                        if g.home_score is None or g.away_score is None:
-                            continue
-                        if g.home_team == t and g.home_score > g.away_score:
-                            rival_wins += 1
-                        elif g.away_team == t and g.away_score > g.home_score:
-                            rival_wins += 1
-                    # Rival's min wins vs team's max wins — must be STRICTLY more
-                    # (at equal wins, tiebreakers could favor either team)
-                    if rival_wins > team_max_wins:
-                        can_win_division = False
-                        break
-            if not can_win_division:
-                elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-                return CPSolverResult(
-                    team=team, status=ClinchStatus.ELIMINATED,
-                    clinched=False, eliminated=True, exhaustive=True,
-                    solve_time_ms=elapsed_ms, num_variables=0,
-                    record_groups_completed=0, record_groups_total=0,
-                )
-
-    # Tier 2: Division clinch (min wins > all division rivals' max)
-    team_div_info = get_team_division(team)
-    if team_div_info:
-        _, team_div = team_div_info
-        div_rivals_max = [
-            mx for t, mn, mx in conf_win_bounds
-            if t != team and get_team_division(t) and get_team_division(t)[1] == team_div
-        ]
-        if div_rivals_max and team_min_wins > max(div_rivals_max):
-            elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-            result = CPSolverResult(
-                team=team, status=ClinchStatus.CLINCHED,
-                clinched=True, eliminated=False, exhaustive=True,
-                solve_time_ms=elapsed_ms, num_variables=0,
-                record_groups_completed=0, record_groups_total=0,
-            )
-            return _enrich_clinch_result(
-                result, team, all_games, cutoff_week, remaining_games,
-                fixed_standings, all_contenders, conference, config,
-            )
-
-    # --- Step 4: Constraint-based solver (Tier 3) ---
-    # Model NFL playoff structure: 4 division winners + 3 wild cards = 7 spots.
-    # A team makes playoffs if they win their division OR get a wild card.
-    #
-    # Clinch check: "Is it possible for the team to MISS playoffs?"
-    #   Model "team misses" = team doesn't win division AND isn't top-3 wild card.
-    #   If INFEASIBLE → clinched.
-    #
-    # Elimination check: "Is it possible for the team to MAKE playoffs?"
-    #   Model "team makes it" = team wins division OR is top-3 wild card.
-    #   If INFEASIBLE → eliminated.
-
-    from src.nfl_teams import get_team_division, NFL_TEAMS
-
-    # Group contenders by division
-    div_teams: dict[str, list[str]] = {}
-    for t in all_contenders:
-        dinfo = get_team_division(t)
-        if dinfo:
-            _, d = dinfo
-            if d not in div_teams:
-                div_teams[d] = []
-            div_teams[d].append(t)
-
-    team_div = get_team_division(team)[1] if get_team_division(team) else None
-    num_variables = 0
-
-    # --- Precompute H2H outcomes for division tiebreaker awareness ---
-    # For each pair of division rivals, determine if H2H is decided:
-    # h2h_decided[(a, b)] = True means 'a' has won the H2H against 'b'
-    # (a leads in wins among their matchups AND no future games remain)
-    h2h_decided: dict[tuple[str, str], bool] = {}
-    for div_name, teams_in_div_list in div_teams.items():
-        for i, t_a in enumerate(teams_in_div_list):
-            for t_b in teams_in_div_list[i + 1:]:
-                wins_a = wins_b = 0
-                future_h2h = 0
-                for g in all_games:
-                    if not ((g.home_team == t_a and g.away_team == t_b) or
-                            (g.home_team == t_b and g.away_team == t_a)):
-                        continue
-                    if g.week > cutoff_week:
-                        future_h2h += 1
-                        continue
-                    if g.status != GameStatus.COMPLETED:
-                        continue
-                    if g.home_score is None or g.away_score is None:
-                        continue
-                    if g.home_score > g.away_score:
-                        if g.home_team == t_a:
-                            wins_a += 1
-                        else:
-                            wins_b += 1
-                    elif g.away_score > g.home_score:
-                        if g.away_team == t_a:
-                            wins_a += 1
-                        else:
-                            wins_b += 1
-                # H2H is decided if one side leads AND no future games can flip it
-                if future_h2h == 0 and wins_a != wins_b:
-                    if wins_a > wins_b:
-                        h2h_decided[(t_a, t_b)] = True  # a beats b
-                        h2h_decided[(t_b, t_a)] = False  # b loses to a
-                    else:
-                        h2h_decided[(t_a, t_b)] = False
-                        h2h_decided[(t_b, t_a)] = True
-
-    # --- Step 4a: Clinch check ---
-    # "Can the team miss the playoffs?"
-    # Team misses if:
-    #   (1) At least one division rival has wins >= team's wins (team doesn't win division by wins alone), AND
-    #   (2) At least 3 non-division-winner teams from other divisions have wins >= team's wins
-    #       (filling all 3 wild card spots above team)
-    #
-    # Simplified model: team misses if 7 other teams all have wins >= team's wins.
-    # BUT we refine: team makes it if they win their division (no rival matches them).
-    # So "team misses" requires: (a) a division rival ties/beats them, AND (b) they lose the wild card race.
-    #
-    # Conservative clinch: if it's INFEASIBLE for ANY division rival to reach team's
-    # min wins AND INFEASIBLE for 3 non-division teams from other divisions to all
-    # reach team's min wins → clinched.
-    #
-    # Simpler approach that works: "team misses" = at least one div rival has wins >= team
-    # AND at least 6 other teams (from any division) have wins >= team.
-    # (Because if 7 total teams beat/tie team AND one is from their division, team
-    # neither wins division nor gets wild card.)
-
-    clinch_model, clinch_gvars, clinch_tvars = _build_ranking_model(
-        team=team, conference=conference, all_games=all_games,
-        remaining_games=remaining_games, fixed_standings=fixed_standings,
-        contenders=all_contenders,
-    )
-    num_variables = len(clinch_gvars)
-    clinch_target_wins = clinch_tvars[team][0]
-
-    # Create indicators: for each other team, does it match/beat target?
-    clinch_beats: dict[str, Any] = {}
-    for t in all_contenders:
-        if t == team:
-            continue
-        t_wins = clinch_tvars[t][0]
-        indicator = clinch_model.new_bool_var(f"beats_{t}")
-        clinch_model.add(t_wins >= clinch_target_wins).only_enforce_if(indicator)
-        clinch_model.add(t_wins <= clinch_target_wins - 1).only_enforce_if(indicator.negated())
-        clinch_beats[t] = indicator
-
-    # Constraint: at least one DIVISION rival matches/beats target
-    # (This strengthens the clinch model — team can only miss if they also lose division)
-    if team_div and team_div in div_teams:
-        div_rival_beats = [clinch_beats[t] for t in div_teams[team_div] if t != team and t in clinch_beats]
-        if div_rival_beats:
-            clinch_model.add(sum(div_rival_beats) >= 1)
-        # If no division rivals in contenders, skip this constraint.
-        # The 7-teams-above constraint alone will determine clinch.
-
-    # Constraint: at least 7 total teams (including the div rival) match/beat target.
-    # This means team finishes 8th or worse by wins in the conference.
-    all_beats = list(clinch_beats.values())
-    clinch_model.add(sum(all_beats) >= 7)
-
-    clinch_solver = cp_model.CpSolver()
-    clinch_solver.parameters.max_time_in_seconds = config.time_limit / 2
-    clinch_status = clinch_solver.solve(clinch_model)
-
-    if clinch_status == cp_model.INFEASIBLE:
-        elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-        result = CPSolverResult(
-            team=team, status=ClinchStatus.CLINCHED,
-            clinched=True, eliminated=False, exhaustive=True,
-            solve_time_ms=elapsed_ms, num_variables=num_variables,
-            record_groups_completed=0, record_groups_total=0,
+        result.clinched_homefield = (
+            result.clinched_division
+            and not counterexamples.misses_top_seed
+            and is_impossible(lambda m: m.require_not_top_seed(team))
         )
-        return _enrich_clinch_result(
-            result, team, all_games, cutoff_week, remaining_games,
-            fixed_standings, all_contenders, conference, config,
-        )
-
-    # --- Step 4b: Elimination check ---
-    # "Can the team make the playoffs?"
-    # NFL playoffs: 4 division winners (seeds 1-4) + 3 wild cards (seeds 5-7).
-    # Team makes it if EITHER:
-    #   (a) Team wins its division (best record in division, wins tiebreakers), OR
-    #   (b) Team gets a wild card: among non-division-winners, team is in top 3 by wins.
-    #
-    # Model each division's winner, then count wild card competitors correctly.
-
-    elim_model, elim_gvars, elim_tvars = _build_ranking_model(
-        team=team, conference=conference, all_games=all_games,
-        remaining_games=remaining_games, fixed_standings=fixed_standings,
-        contenders=all_contenders,
-    )
-    elim_target_wins = elim_tvars[team][0]
-
-    # --- Model division winners ---
-    # For each division, create BoolVars indicating which team wins it.
-    # Simplification: division winner = team with most wins in that division.
-    # (Ignores tiebreakers at same wins — conservative for elimination)
-    div_winner_vars: dict[str, Any] = {}  # team → BoolVar "is division winner"
-
-    for div_name, teams_in_div in div_teams.items():
-        # For each team in this division, create "is_winner" BoolVar
-        winner_bools = []
-        for t in teams_in_div:
-            if t not in elim_tvars:
-                continue
-            is_winner = elim_model.new_bool_var(f"div_winner_{t}")
-            div_winner_vars[t] = is_winner
-            winner_bools.append(is_winner)
-
-            # is_winner => this team beats every rival in the division.
-            # If H2H is decided and rival leads, team needs STRICTLY more wins.
-            # If H2H is undecided or team leads, team needs >= wins.
-            for rival in teams_in_div:
-                if rival == t or rival not in elim_tvars:
-                    continue
-                t_wins_var = elim_tvars[t][0]
-                rival_wins_var = elim_tvars[rival][0]
-                # Check if rival has won the H2H against t (decided)
-                rival_leads_h2h = h2h_decided.get((rival, t), False)
-                if rival_leads_h2h:
-                    # Rival won H2H → t needs strictly more wins to win division
-                    elim_model.add(t_wins_var >= rival_wins_var + 1).only_enforce_if(is_winner)
-                else:
-                    # H2H undecided or t leads → t needs >= wins
-                    elim_model.add(t_wins_var >= rival_wins_var).only_enforce_if(is_winner)
-
-        # Exactly one team wins each division
-        if winner_bools:
-            elim_model.add(sum(winner_bools) == 1)
-
-    # --- BoolVar: target team wins its division ---
-    target_wins_div = div_winner_vars.get(team)
-    if target_wins_div is None:
-        # Team not in any division? Shouldn't happen
-        target_wins_div = elim_model.new_bool_var("wins_div_fallback")
-        elim_model.add(target_wins_div == 0)
-
-    # --- BoolVar: target team gets a wild card ---
-    # Wild card: team is NOT a division winner AND is among the top 3
-    # non-division-winners by wins in the conference.
-    # "Top 3 non-winners" = at most 2 other non-winners have strictly more wins.
-    #
-    # For each other team: they block a wild card spot if they're NOT a division
-    # winner AND have strictly more wins than target.
-    wc_blockers: list[Any] = []
-    for t in all_contenders:
-        if t == team:
-            continue
-        t_wins = elim_tvars[t][0]
-        t_is_winner = div_winner_vars.get(t)
-        if t_is_winner is None:
-            continue
-
-        # blocker = (t is NOT div winner) AND (t has more wins than target)
-        blocker = elim_model.new_bool_var(f"wc_blocks_{t}")
-        has_more_wins = elim_model.new_bool_var(f"more_wins_{t}")
-        elim_model.add(t_wins >= elim_target_wins + 1).only_enforce_if(has_more_wins)
-        elim_model.add(t_wins <= elim_target_wins).only_enforce_if(has_more_wins.negated())
-
-        # blocker = NOT(div_winner) AND has_more_wins
-        # blocker => NOT div_winner
-        elim_model.add(t_is_winner == 0).only_enforce_if(blocker)
-        # blocker => has_more_wins
-        elim_model.add(has_more_wins == 1).only_enforce_if(blocker)
-        # NOT blocker => NOT(NOT div_winner AND has_more_wins)
-        # i.e., NOT blocker => div_winner OR NOT has_more_wins
-        elim_model.add(t_is_winner + (1 - has_more_wins) >= 1).only_enforce_if(blocker.negated())
-
-        wc_blockers.append(blocker)
-
-    # Target gets wild card if: NOT a div winner AND at most 2 blockers
-    gets_wc = elim_model.new_bool_var("gets_wildcard")
-    num_blockers = elim_model.new_int_var(0, 15, "num_wc_blockers")
-    elim_model.add(num_blockers == sum(wc_blockers))
-    # gets_wc => NOT target_wins_div (team is not a winner)
-    elim_model.add(target_wins_div == 0).only_enforce_if(gets_wc)
-    # gets_wc => num_blockers <= 2
-    elim_model.add(num_blockers <= 2).only_enforce_if(gets_wc)
-
-    # Team makes playoffs: wins division OR gets wild card
-    elim_model.add(target_wins_div + gets_wc >= 1)
-
-    elim_solver = cp_model.CpSolver()
-    remaining_time = config.time_limit - (time.perf_counter() - start_time)
-    elim_solver.parameters.max_time_in_seconds = max(remaining_time, 1.0)
-    elim_status = elim_solver.solve(elim_model)
-
-    if elim_status == cp_model.INFEASIBLE:
-        elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-        return CPSolverResult(
-            team=team, status=ClinchStatus.ELIMINATED,
-            clinched=False, eliminated=True, exhaustive=True,
-            solve_time_ms=elapsed_ms, num_variables=num_variables,
-            record_groups_completed=0, record_groups_total=0,
-        )
-
-    # --- Step 5: Determine status ---
-    elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-
-    if clinch_status == cp_model.UNKNOWN or elim_status == cp_model.UNKNOWN:
-        return CPSolverResult(
-            team=team, status=ClinchStatus.INCONCLUSIVE,
-            clinched=False, eliminated=False, exhaustive=False,
-            solve_time_ms=elapsed_ms, num_variables=num_variables,
-            error="Solver timed out",
-            record_groups_completed=0, record_groups_total=0,
-        )
-
-    return CPSolverResult(
-        team=team, status=ClinchStatus.ALIVE,
-        clinched=False, eliminated=False, exhaustive=True,
-        solve_time_ms=elapsed_ms, num_variables=num_variables,
-        record_groups_completed=0, record_groups_total=0,
-    )
+    elif timed_out:
+        result.status = ClinchStatus.INCONCLUSIVE
+        result.exhaustive = False
+        result.error = "Solver timed out"
+    return finish()
 
 
 def _solve_clinch_worker(
