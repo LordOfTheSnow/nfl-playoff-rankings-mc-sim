@@ -589,8 +589,7 @@ async function renderSimulations(contentEl) {
     if (showWarning) {
       html += `<p class="mdn-hint" style="color:var(--mdn-accent-700);margin:0 0 16px">${results.low_confidence ? "Low confidence." : ""}${results.convergence_achieved ? "" : " Convergence not achieved."}</p>`;
     }
-    html += _renderPlayoffProbabilityTables(results.team_results);
-    html += _renderSeedingMatrix(results.team_results);
+    html += `<div id="sim-team-tables">${_renderTeamTables(results)}</div>`;
     html += _renderTopScenarios(results.top_scenarios);
   } else {
     html += `<p class="mdn-hint" style="margin-bottom:28px">No simulation results yet — configure the controls above and click Simulate.</p>`;
@@ -606,16 +605,24 @@ async function renderSimulations(contentEl) {
   _wireSimulationHeaderCard(status);
 
   if (results) {
-    // Attach click handlers for team names
-    contentEl.querySelectorAll("[data-team-click]").forEach((el) => {
-      el.addEventListener("click", (e) => {
-        e.preventDefault();
-        const teamName = el.getAttribute("data-team-click");
-        _showTeamDetail(teamName, results);
-      });
-    });
+    _wireTeamLinks(contentEl, results);
     _loadSimCpStatus(contentEl, results);
   }
+}
+
+/** The per-team tables, whose order depends on the CP solver statuses. */
+function _renderTeamTables(results) {
+  return _renderPlayoffProbabilityTables(results.team_results) + _renderSeedingMatrix(results.team_results);
+}
+
+/** Make the team names inside `rootEl` open the team detail panel. */
+function _wireTeamLinks(rootEl, results) {
+  rootEl.querySelectorAll("[data-team-click]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.preventDefault();
+      _showTeamDetail(el.getAttribute("data-team-click"), results);
+    });
+  });
 }
 
 /**
@@ -632,8 +639,24 @@ function _simCpStatusFor(teamName) {
 }
 
 /**
+ * Order teams by simulated playoff probability, best first. Among equal
+ * probabilities, teams proven to have clinched come first and eliminated
+ * ones last, so a team at "<0.1%" ranks above those at a proven 0.0%; then
+ * alphabetical. Mirrors export.py's `_playoff_odds_key`.
+ */
+function _comparePlayoffOdds(a, b) {
+  const rank = (team) => ({ clinched: 0, eliminated: 2 })[_simCpStatusFor(team)] ?? 1;
+  return (
+    b.playoff_probability - a.playoff_probability ||
+    rank(a.team) - rank(b.team) ||
+    a.team.localeCompare(b.team)
+  );
+}
+
+/**
  * Fetch CP clinch/elimination statuses for the result's cutoff week (in the
- * background) and re-label every rendered playoff percentage. Until (or if
+ * background), then redraw the team tables in their final order and re-label
+ * every other rendered playoff percentage. Until (or if
  * never) they arrive, extremes conservatively show as "<0.1%"/">99.9%".
  *
  * @param {HTMLElement} contentEl
@@ -654,6 +677,11 @@ async function _loadSimCpStatus(contentEl, results) {
     _simCpStatus = { results, byTeam };
   }
   if (window._simulationResults !== results) return; // a newer run replaced it
+  const tablesEl = contentEl.querySelector("#sim-team-tables");
+  if (tablesEl) {
+    tablesEl.innerHTML = _renderTeamTables(results);
+    _wireTeamLinks(tablesEl, results);
+  }
   contentEl.querySelectorAll("[data-pct-team]").forEach((el) => {
     const pct = parseFloat(el.getAttribute("data-pct"));
     el.textContent = App.formatPlayoffPct(pct, _simCpStatusFor(el.getAttribute("data-pct-team")));
@@ -685,7 +713,7 @@ function _renderDataConfidence(results) {
 
 /**
  * Render playoff probability summary tables grouped by conference.
- * Sorted descending by probability; alphabetical for ties.
+ * Sorted by _comparePlayoffOdds.
  *
  * @param {Array} teamResults - Array of team result objects.
  * @returns {string} HTML string.
@@ -696,13 +724,7 @@ function _renderPlayoffProbabilityTables(teamResults) {
 
   for (const conf of ["AFC", "NFC"]) {
     const teams = conferences[conf] || [];
-    // Sort descending by playoff_probability, alphabetical for ties
-    teams.sort((a, b) => {
-      if (b.playoff_probability !== a.playoff_probability) {
-        return b.playoff_probability - a.playoff_probability;
-      }
-      return a.team.localeCompare(b.team);
-    });
+    teams.sort(_comparePlayoffOdds);
 
     html += `<div class="mdn-conf-head">
       <img src="img/logos/${conf.toLowerCase()}.png" alt="${conf}" width="26" height="26">
@@ -791,13 +813,7 @@ function _renderSeedingMatrix(teamResults) {
 
   for (const conf of ["AFC", "NFC"]) {
     const teams = conferences[conf] || [];
-    // Sort descending by playoff_probability, alphabetical for ties
-    teams.sort((a, b) => {
-      if (b.playoff_probability !== a.playoff_probability) {
-        return b.playoff_probability - a.playoff_probability;
-      }
-      return a.team.localeCompare(b.team);
-    });
+    teams.sort(_comparePlayoffOdds);
 
     html += `<div class="mdn-conf-head">
       <img src="img/logos/${conf.toLowerCase()}.png" alt="${conf}" width="26" height="26">

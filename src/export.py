@@ -501,6 +501,13 @@ def format_playoff_pct(pct: float, cp_status: str | None) -> str:
     return text + "%"
 
 
+def _playoff_odds_key(t: dict[str, Any], cp_status: dict[str, str | None]) -> tuple[float, int, str]:
+    """Mirrors frontend _comparePlayoffOdds: best simulated probability first;
+    among equals, proven clinched first and eliminated last, then by name."""
+    rank = {"clinched": 0, "eliminated": 2}.get(cp_status.get(t["team"]) or "", 1)
+    return (-t["playoff_probability"], rank, t["team"])
+
+
 def _wc_cp_status(t: dict[str, Any]) -> str | None:
     """CP status of a POST /api/wildcard team entry, from its flags."""
     if t.get("clinched"):
@@ -671,7 +678,7 @@ def render_simulation_content(
             by_conference[conf].append(t)
 
     for conf in _CONFERENCES:
-        teams = sorted(by_conference[conf], key=lambda t: (-t["playoff_probability"], t["team"]))
+        teams = sorted(by_conference[conf], key=lambda t: _playoff_odds_key(t, cp_status))
         rows = []
         for idx, t in enumerate(teams):
             leader_cls = ' class="mdn-leader"' if idx == 6 else ""
@@ -696,7 +703,7 @@ def render_simulation_content(
 
     seed_cols = "".join(f'<th class="mdn-num">Seed {n}</th>' for n in range(1, 8))
     for conf in _CONFERENCES:
-        teams = sorted(by_conference[conf], key=lambda t: (-t["playoff_probability"], t["team"]))
+        teams = sorted(by_conference[conf], key=lambda t: _playoff_odds_key(t, cp_status))
         rows = []
         for t in teams:
             seed_cells = []
