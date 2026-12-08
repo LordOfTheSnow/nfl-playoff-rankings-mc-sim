@@ -412,7 +412,7 @@ Requests a best-effort stop of a running simulation job. Already-dispatched work
 
 ### `GET /api/cp-clinch/{team}`
 
-CP-SAT solver: determines whether a team has mathematically clinched or been eliminated.
+CP-SAT solver: determines whether a team has mathematically clinched or been eliminated. Only proven statuses are reported; see [Algorithms](algorithms.md#cp-solver--mathematical-clinching--elimination).
 
 **Path parameter:** team abbreviation (e.g., `DET`)
 
@@ -436,15 +436,17 @@ CP-SAT solver: determines whether a team has mathematically clinched or been eli
   "exhaustive": true,
   "solve_time_ms": 28,
   "num_variables": 64,
-  "minimum_seed": 1,
+  "minimum_seed": null,
   "magic_number": null,
   "error": null,
-  "record_groups_completed": 15,
-  "record_groups_total": 15
+  "record_groups_completed": 0,
+  "record_groups_total": 0
 }
 ```
 
-Possible `status` values: `"clinched"`, `"eliminated"`, `"alive"`, `"timeout"`
+Possible `status` values: `"clinched"`, `"eliminated"`, `"alive"`, `"inconclusive"` (the time limit was reached; `error` says so)
+
+`num_variables` is the number of undecided games in the solver's model, or 0 if no proof was needed. `minimum_seed` and `magic_number` are always `null`, and `record_groups_completed` and `record_groups_total` always 0; they are reserved.
 
 ---
 
@@ -473,10 +475,10 @@ Runs the CP solver for all 32 teams, grouped by conference.
         "clinched_homefield": false,
         "solve_time_ms": 31,
         "num_variables": 32,
-        "minimum_seed": 2,
+        "minimum_seed": null,
         "magic_number": null,
-        "record_groups_completed": 6,
-        "record_groups_total": 6
+        "record_groups_completed": 0,
+        "record_groups_total": 0
       }
     ],
     "NFC": ["..."]

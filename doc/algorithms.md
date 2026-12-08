@@ -225,97 +225,44 @@ The CP solver uses [Google OR-Tools CP-SAT](https://developers.google.com/optimi
 | **Eliminated** | No possible combination of remaining game outcomes can result in this team making the playoffs |
 | **Alive** | Neither clinched nor eliminated — the team's fate still depends on future results |
 
-### The Hybrid Approach
+Both statuses are only reported when proven. If neither can be proven, the team stays "alive", so the solver may show a clinch or elimination later than it is strictly true, but not too early.
 
-NFL tiebreakers are deeply conditional (head-to-head, common games, strength of victory, division/conference record, net points — roughly 11 steps). Encoding them as linear constraints would be impractical. Instead the solver uses a hybrid strategy:
-
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                         CP-SAT + Standings Hybrid                        │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                         │
-│  ┌───────────────────────────┐    ┌──────────────────────────────────┐  │
-│  │     CP-SAT Layer          │    │     Standings Engine Layer       │  │
-│  │                           │    │                                  │  │
-│  │  • Win/loss/tie counts    │    │  • Full tiebreaker logic         │  │
-│  │  • Record bounds          │    │  • Head-to-head records          │  │
-│  │  • Simple dominance       │    │  • Common games                  │  │
-│  │  • W + L + T = 17         │    │  • Strength of victory/schedule  │  │
-│  │  • Constraint propagation │    │  • Net points                    │  │
-│  │                           │    │  • compute_standings()           │  │
-│  │  Prunes impossible        │    │  • determine_playoff_bracket()   │  │
-│  │  combinations FAST        │    │  Validates actual bracket result │  │
-│  └─────────────┬─────────────┘    └───────────────┬──────────────────┘  │
-│                │                                   │                     │
-│                └──────────────┬────────────────────┘                     │
-│                               │                                         │
-│                               ▼                                         │
-│                    ┌─────────────────────┐                              │
-│                    │ Clinched / Eliminated│                              │
-│                    │ / Alive             │                              │
-│                    └─────────────────────┘                              │
-│                                                                         │
-└─────────────────────────────────────────────────────────────────────────┘
-```
-
-1. **CP-SAT handles the arithmetic** — win/loss/tie counts, record bounds, and simple dominance relationships are modeled as integer constraints.
-2. **The existing standings engine handles tiebreakers** — for each candidate assignment that passes CP-SAT filtering, the full `compute_standings()` + `determine_playoff_bracket()` pipeline validates whether the target team actually makes or misses the bracket.
-3. **Best of both worlds** — CP-SAT's constraint propagation prunes impossible record combinations early, while the standings engine handles the complex conditional logic that constraints can't express.
-
-### Why It's Fast (3.4 x 10^30 -> 28ms)
-
-At cutoff week 14, there are 64 remaining games. Brute-force enumeration would require checking 3^64 ~ 3.4 x 10^30 possible outcome combinations. The solver finishes in tens of milliseconds through three key techniques:
-
-#### 1. Record Group Decomposition
+### How It Works
 
 ```
-                    Target team has 4 remaining games
-                                  │
-                    ┌─────────────┼─────────────────┐
-                    │             │                  │
-                    ▼             ▼                  ▼
-              ┌──────────┐ ┌──────────┐       ┌──────────┐
-              │ 4-0-0    │ │ 3-1-0    │  ...  │ 0-4-0    │
-              │ (1 combo)│ │ (4 combo)│       │ (1 combo)│
-              └──────┬───┘ └──────┬───┘       └──────┬───┘
-                     │            │                   │
-                     ▼            ▼                   ▼
-              Solve: "Given    Solve: "Given      Solve: "Given
-              10-7 finish,     9-8 finish,        6-11 finish,
-              any assignment   any assignment     any assignment
-              of 60 other      of 60 other        of 60 other
-              games where      games where        games where
-              team misses?"    team misses?"      team misses?"
+ Play out seasons that          found one
+ would contradict the claim ───────────────▶ claim is false
+ (real standings engine)
+          │ none found
+          ▼
+ Ask CP-SAT for a solution      INFEASIBLE
+ where the claim is false   ───────────────▶ claim is proven
+          │ feasible
+          ▼
+ not proven → alive
 ```
 
-Instead of exploring the full outcome space, the solver decomposes by the target team's possible final record. With 4 remaining games, there are only 15 possible final records (the formula is (N+1)(N+2)/2). Each record becomes a separate, tractable subproblem.
+1. **Look for a counterexample.** The team wins all its remaining games (to refute an elimination) or loses them all (to refute a clinch), and the other games follow a random power ranking. The real `compute_standings()` + `determine_playoff_bracket()` pipeline then decides the bracket. Up to 24 seasons are played per question with a fixed seed, so results are reproducible. This settles most teams within milliseconds.
+2. **Try to prove the claim.** CP-SAT gets a model of how the conference's playoff field is filled, plus the opposite of the claim: "eliminated" is proven if "the team makes the playoffs" is infeasible, "clinched" if "the team misses the playoffs" is infeasible. The division title and the #1 seed are proven the same way, for teams that have clinched.
 
-#### 2. CP-SAT Constraint Propagation
+### The Playoff Field Model
 
-Each subproblem has ~64 game variables (domain {0,1,2}). CP-SAT doesn't enumerate them — it propagates constraints:
-- **W + L + T = 17** for every team arithmetically locks many variables
-- **Target team record is fixed** — e.g., Panthers must finish 10-7-0, so their 4 game outcomes are heavily constrained
-- **Dominance bounds** prune teams that can't possibly reach 7th place by wins alone
+Every open game of the conference's 16 teams is a win, loss or tie. An open game is one after the cutoff week, or an earlier one that isn't completed; cancelled games don't count at all. On top of that the model follows the NFL procedure:
 
-Through arc consistency and domain reduction, OR-Tools eliminates vast swaths of the search space without generating a single solution. Many record groups are proved INFEASIBLE instantly via propagation alone.
+- **Records** are compared by win percentage, with a tie worth half a win.
+- **Division order.** Each division is ranked 1-4; the first is the champion. Teams level on record are separated by head-to-head among exactly the tied teams, then division record, common games and conference record.
+- **Wild cards** are picked one at a time. Each pick compares only the best team left in each division, so division ties are settled first. If two teams are level, head-to-head, conference record and common games (at least 4 common opponents) apply in that order. If more are level, a team can only be picked over another if it has at least as good a conference record or beat it.
+- **The #1 seed** is a pick among the four champions by the same rules.
 
-#### 3. Early Termination
+Later tiebreakers (strength of victory, strength of schedule, points) aren't modeled, nor is the rest of the procedure after a step has separated only some of three or more tied teams. Those ties may go either way. The model therefore allows every final table that is really possible, and some that aren't. That is what makes "infeasible" a proof, and why a feasible solution proves nothing.
 
-The solver needs exactly **one witness** to answer each question:
-- **Elimination check**: finds one assignment where the team makes playoffs -> not eliminated (stop)
-- **Clinch check**: finds one assignment where the team misses playoffs -> not clinched (stop)
+### Example
 
-In practice, most teams are resolved in 1-2 record groups out of 15+.
+After week 13 of 2026, the Cardinals (4-9) could still finish 8-9, level with the Rams and Seahawks (both 7-5), with one wild card left. But those two still play each other twice, so either one of them finishes above 8 wins, or all three are level and the Seahawks win on head-to-head among the three. The Cardinals are eliminated, although no team is out of reach on wins alone.
 
-### Real Example
+### Performance
 
-| Metric | Value |
-|---|---|
-| Season 2025, cutoff week 16 | All 32 teams |
-| Remaining games per team | 2 (32 total conference games) |
-| Brute-force space | 3^32 ~ 1.85 x 10^15 |
-| Total solve time | 0.3 seconds |
-| Method | 2 CP-SAT Solve() calls per team, pure infeasibility |
+With 79 games left in the season (2026, week 13), all 32 teams take about 11 seconds in total. Teams settled by a counterexample take a few milliseconds; the others take 0.5-3 seconds. Results are cached until new data is fetched or the solver changes (`SOLVER_VERSION` in `src/cp_solver.py`).
 
 ### API Endpoints
 

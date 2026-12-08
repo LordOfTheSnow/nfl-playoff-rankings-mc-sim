@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Missed eliminations and clinches**: the CP solver now takes tiebreakers into account (head-to-head, division, conference and common-games record, including ties between three or more teams) instead of comparing win totals only. After week 13 of 2026, for example, the Titans and Cardinals are now correctly shown as eliminated
+- **False "clinched" status**: a team could be shown as clinched although it could still miss the playoffs, because the solver ignored that division winners get in with a worse record (e.g. the Cardinals after week 16 of 2020, who then missed out)
+- **False "eliminated" status**: tied games now count as half a win when the solver compares records (e.g. the Colts after week 15 of 2022)
+- Clinch/elimination results cached by an earlier version are recalculated automatically. See [Algorithms](doc/algorithms.md#cp-solver--mathematical-clinching--elimination)
+
 ## [1.5.2] - 2026-11-30
 
 ### Fixed
