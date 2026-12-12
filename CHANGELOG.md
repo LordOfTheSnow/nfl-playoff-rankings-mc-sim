@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.4] - 2026-12-12
+
+### Fixed
+- **Team links on the Simulations page**: clicking a team name in the playoff probability or seeding tables opens that team's details panel again. Previously the clicks did nothing except jump to `#` at the top of the page, because the Wild Card page's link handling replaced the Simulations page's own
+
 ## [1.5.3] - 2026-12-08
 
 ### Fixed
@@ -534,7 +539,8 @@ Full "Modernist" redesign of every page (flat red-on-white style, Bootstrap remo
 - Property-based test strategies using Hypothesis
 - 104 unit/integration tests passing
 
-[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.3...HEAD
+[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.4...HEAD
+[1.5.4]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.3...v1.5.4
 [1.5.3]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.0...v1.5.1

@@ -605,7 +605,7 @@ async function renderSimulations(contentEl) {
   _wireSimulationHeaderCard(status);
 
   if (results) {
-    _wireTeamLinks(contentEl, results);
+    _wireSimTeamLinks(contentEl, results);
     _loadSimCpStatus(contentEl, results);
   }
 }
@@ -616,7 +616,7 @@ function _renderTeamTables(results) {
 }
 
 /** Make the team names inside `rootEl` open the team detail panel. */
-function _wireTeamLinks(rootEl, results) {
+function _wireSimTeamLinks(rootEl, results) {
   rootEl.querySelectorAll("[data-team-click]").forEach((el) => {
     el.addEventListener("click", (e) => {
       e.preventDefault();
@@ -680,7 +680,7 @@ async function _loadSimCpStatus(contentEl, results) {
   const tablesEl = contentEl.querySelector("#sim-team-tables");
   if (tablesEl) {
     tablesEl.innerHTML = _renderTeamTables(results);
-    _wireTeamLinks(tablesEl, results);
+    _wireSimTeamLinks(tablesEl, results);
   }
   contentEl.querySelectorAll("[data-pct-team]").forEach((el) => {
     const pct = parseFloat(el.getAttribute("data-pct"));
