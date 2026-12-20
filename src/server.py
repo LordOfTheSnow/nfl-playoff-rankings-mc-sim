@@ -2227,6 +2227,7 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
             cutoff_week=cutoff_week,
             wildcard_actual=wildcard_actual,
             wildcard_simulated=wildcard_simulated,
+            cp_results=self._cp_results_by_team(cutoff_week),
         )
         self._send_html_response(200, html)
 
@@ -2278,6 +2279,7 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
             cutoff_week=cutoff_week,
             wildcard_actual=wildcard_actual,
             wildcard_simulated=wildcard_simulated,
+            cp_results=self._cp_results_by_team(cutoff_week),
         )
         filename = export.export_filename(server.season_year, "zip")
         self._send_binary_response(200, zip_bytes, "application/zip", filename)
@@ -2392,20 +2394,29 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
             logger.exception("Error computing Wild Card data")
             return _json_error(500, "Error computing Wild Card data", str(e))
 
-    def _cp_status_by_team(self, cutoff_week: int) -> dict[str, str]:
-        """CP solver status ("clinched"/"eliminated"/"alive"/...) per team at
-        cutoff_week, via the GET /api/cp-clinch-all handler (and its cache).
-        Empty if the solver is unavailable or fails.
+    def _cp_results_by_team(self, cutoff_week: int | None) -> dict[str, dict[str, Any]]:
+        """CP solver result entry per team at cutoff_week (None: auto-detect),
+        via the GET /api/cp-clinch-all handler (and its cache). Empty if the
+        solver is unavailable or fails.
         """
-        clinch_data = self._capture_json_response(
-            self._handle_get_cp_clinch_all, f"/api/cp-clinch-all?cutoff_week={cutoff_week}"
-        )
-        status: dict[str, str] = {}
-        if clinch_data:
-            for conf_entries in clinch_data.get("conferences", {}).values():
-                for entry in conf_entries:
-                    status[entry["team"]] = entry.get("status")
-        return status
+        path = "/api/cp-clinch-all"
+        if cutoff_week is not None:
+            path += f"?cutoff_week={cutoff_week}"
+        clinch_data = self._capture_json_response(self._handle_get_cp_clinch_all, path)
+        if not clinch_data:
+            return {}
+        return {
+            entry["team"]: entry
+            for conf_entries in clinch_data.get("conferences", {}).values()
+            for entry in conf_entries
+        }
+
+    def _cp_status_by_team(self, cutoff_week: int) -> dict[str, str]:
+        """CP solver status ("clinched"/"eliminated"/"alive"/...) per team."""
+        return {
+            team: entry.get("status")
+            for team, entry in self._cp_results_by_team(cutoff_week).items()
+        }
 
     @staticmethod
     def _load_export_logos(static_dir: str) -> dict[str, bytes]:

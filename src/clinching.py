@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from multiprocessing import Pool
 from typing import Any, TYPE_CHECKING
 
+from src.cp_solver import _is_open
 from src.data_client import Game, GameStatus, derive_season_weeks
 from src.nfl_teams import NFL_TEAMS, get_team_conference
 from src.simulator import SimulationConfig, _simulate_game_standalone
@@ -218,7 +219,8 @@ def identify_contenders(
     standing_map = {s.team: s for s in standings}
 
     # Remaining games = weeks after cutoff (regardless of actual game status)
-    remaining_games = [g for g in all_games if g.week > cutoff_week]
+    # plus games up to the cutoff that haven't been played yet
+    remaining_games = [g for g in all_games if _is_open(g, cutoff_week)]
 
     # Calculate max possible wins for each conference team
     current_wins = []
@@ -260,18 +262,20 @@ def get_relevant_games(
     """Partition remaining games into team games and relevant other games.
 
     Relevant = any remaining game where at least one team is a contender.
-    "Remaining" means week > cutoff_week, regardless of actual game status.
+    "Remaining" means week > cutoff_week, regardless of actual game status, or
+    not played yet (a partly played cutoff week) -- the same split the Monte
+    Carlo simulation and the CP solver use.
 
     Args:
         team: Target team.
         all_games: All season games.
-        cutoff_week: Games in weeks <= cutoff_week are considered fixed/played.
+        cutoff_week: Completed games in weeks <= cutoff_week are fixed.
         contenders: List of contender team names.
 
     Returns:
         Tuple of (team_remaining_games, relevant_other_games).
     """
-    remaining_games = [g for g in all_games if g.week > cutoff_week]
+    remaining_games = [g for g in all_games if _is_open(g, cutoff_week)]
 
     team_games = [
         g for g in remaining_games
@@ -1167,7 +1171,7 @@ def estimate_clinching(
     method = "sampling" if use_sampling else "enumeration"
 
     # Number of game-level combos: 3^n_team (all tested for tiebreaker accuracy)
-    n_team_combos = 3 ** n_team if n_team <= 4 else 81
+    n_team_combos = 3 ** n_team
 
     cpu_count = os.cpu_count() or 1
     ms_per_eval = get_ms_per_eval(all_games, cache=cache)

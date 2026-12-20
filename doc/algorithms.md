@@ -155,7 +155,9 @@ Both `POST /api/simulate` and `POST /api/clinching-scenarios` accept an explicit
 
 ## Clinching Scenarios Solver
 
-When viewing simulation results, clicking a team with playoff probability between 0% and 100% shows a "Clinching Scenarios" button. This computes all minimal sets of game-outcome conditions that guarantee the team a playoff spot. Available after week 14 only.
+When viewing simulation results, clicking a team shows a "Clinching Scenarios" button, unless the CP solver has proven the team clinched or eliminated (a team at "<0.1%" or ">99.9%" is still undecided and gets the button). This computes all minimal sets of game-outcome conditions that guarantee the team a playoff spot. Available after week 14 only.
+
+Games up to the cutoff week that haven't been played yet (a partly played week) count as remaining, as in the Monte Carlo simulation and the CP solver. Sampling can miss rare paths, so for a record without a hit it reports "No path found in sampling"; only enumeration reports "No path to playoffs".
 
 ### Pipeline
 

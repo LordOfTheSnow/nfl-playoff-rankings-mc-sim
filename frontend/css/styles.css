@@ -316,6 +316,10 @@ body {
     background: transparent;
     color: var(--mdn-text);
     border-color: var(--mdn-divider-strong);
+}
+
+/* Question-mark cursor only where hovering actually shows a tooltip. */
+.mdn-tt-wrap > .mdn-tag-outline {
     cursor: help;
 }
 
@@ -438,6 +442,20 @@ body {
     transform: translateX(-50%);
     border: 5px solid transparent;
     border-top-color: var(--mdn-ink);
+}
+
+/* Last table column: open towards the left, so the tooltip isn't cut off at
+   the right edge of the page. */
+.mdn-led-table td:last-child .mdn-tt-pop {
+    left: auto;
+    right: 0;
+    transform: none;
+}
+
+.mdn-led-table td:last-child .mdn-tt-pop::after {
+    left: auto;
+    right: 12px;
+    transform: none;
 }
 
 .mdn-tt-wrap:hover .mdn-tt-pop {
