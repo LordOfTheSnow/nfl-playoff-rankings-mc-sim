@@ -740,17 +740,6 @@ def _process_team_record_batch(args: tuple) -> list[dict[str, Any]]:
                     team, fixed_games, team_outcomes, other_games
                 )
 
-        if not qualifying:
-            results.append({
-                "wins": wins, "losses": losses, "ties": ties,
-                "team_outcomes": team_outcomes,
-                "scenarios": [],
-                "no_path": True,
-                "clinches_regardless": False,
-                "_used_full_tiebreakers": used_full_tiebreakers,
-            })
-            continue
-
         # Check if team clinches regardless of other outcomes:
         # - For enumeration: all possible universes qualified
         # - For sampling: all samples qualified (strong indicator, not proof)
@@ -759,7 +748,7 @@ def _process_team_record_batch(args: tuple) -> list[dict[str, Any]]:
             clinches_regardless = (len(qualifying) == total_universes)
         else:
             # If every single sample qualified, it's very likely a true clinch
-            clinches_regardless = (len(qualifying) == MC_SAMPLES)
+            clinches_regardless = (len(qualifying) == num_samples)
 
         # If fast path claims "clinches regardless" but the MC simulation
         # shows < 100% probability, the simplified tiebreakers are too
@@ -780,6 +769,18 @@ def _process_team_record_batch(args: tuple) -> list[dict[str, Any]]:
                 )
                 clinches_regardless = (len(qualifying) == total_universes)
             used_full_tiebreakers = True
+
+        # Checked after the verification above, which can rule out every universe
+        if not qualifying:
+            results.append({
+                "wins": wins, "losses": losses, "ties": ties,
+                "team_outcomes": team_outcomes,
+                "scenarios": [],
+                "no_path": True,
+                "clinches_regardless": False,
+                "_used_full_tiebreakers": used_full_tiebreakers,
+            })
+            continue
 
         if clinches_regardless:
             # No need for minimality reduction — team clinches no matter what
