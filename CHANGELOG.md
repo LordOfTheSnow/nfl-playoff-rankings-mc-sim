@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.6] - 2026-12-20
+
+### Fixed
+- **False "Clinches regardless of other outcomes" in clinching scenarios**: a record is now only labelled this way if the team qualified in every case checked. Previously the label also appeared when no specific scenario was found, even if the full tiebreaker rules showed that the team does not always, or never, qualify. Such records now read "Possible, but not guaranteed" or show that no path was found
+- **Clinching scenarios with an iteration setting other than 10,000**: sampled clinches are now double-checked with the full tiebreaker rules at every iteration setting. Previously this check only ran at exactly 10,000
+
 ## [1.5.5] - 2026-12-20
 
 ### Fixed
@@ -552,7 +558,8 @@ Full "Modernist" redesign of every page (flat red-on-white style, Bootstrap remo
 - Property-based test strategies using Hypothesis
 - 104 unit/integration tests passing
 
-[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.5...HEAD
+[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.6...HEAD
+[1.5.6]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.5...v1.5.6
 [1.5.5]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.4...v1.5.5
 [1.5.4]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.3...v1.5.4
 [1.5.3]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.2...v1.5.3

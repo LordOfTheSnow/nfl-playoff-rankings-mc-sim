@@ -1283,8 +1283,10 @@ function _renderClinchingResults(data) {
       </div>
       <div style="padding:12px 16px">`;
 
+    // A true clinch is a scenario with zero conditions. No scenario at all
+    // only means no specific set of results could be named.
     if (rg.scenarios.length === 0) {
-      html += `<span class="mdn-tag mdn-tag-accent">Clinches regardless of other outcomes</span>`;
+      html += `<span class="mdn-tag mdn-tag-outline">Possible, but not guaranteed — no specific set of results found</span>`;
     } else {
       const autoClinch = rg.scenarios.some((s) => s.num_conditions === 0);
       const condScenarios = rg.scenarios.filter((s) => s.num_conditions > 0);

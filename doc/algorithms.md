@@ -206,6 +206,7 @@ Games up to the cutoff week that haven't been played yet (a partly played week) 
 - **Fewer conditions = simpler path** — scenarios are sorted simplest first
 - **"No path to playoffs"** means no combination of other results can save the team with that record
 - **"Clinches regardless"** means the team's own record alone is enough, no matter what else happens
+- **"Possible, but not guaranteed"** means the team qualifies in some of the checked cases with that record, but no specific set of other results could be named
 
 ### Limitations
 
