@@ -199,7 +199,8 @@ def _team_ref(
     safe = escape(team_name)
     href = team_link(team_name)
     if href is None:
-        return f"{logo_html} {safe}" if logo_html else safe
+        # Unlinked, but styled (bold) like the linked names on the live pages.
+        return f'{logo_html} <span class="{link_class}">{safe}</span>'
     return f'<a class="{link_class}" href="{escape(href)}">{logo_html} {safe}</a>'
 
 
@@ -276,31 +277,83 @@ def _conf_head(conf: str, logo: LogoRenderer, title: str | None = None) -> str:
     return f'<div class="mdn-conf-head">{logo_html}<h2>{escape(title or conf)}</h2></div>'
 
 
-def _tiebreaker_tag(tiebreaker: str | None) -> str:
-    """Bordered "Tiebreaker" badge — the server only sends a short code
-    (e.g. "Pts +13"), same as live's _buildTiebreakerTag but without the
-    hover tooltip (no rival-team/rule-name context to add in a static export)."""
+# Same wording as standings.js's _buildTiebreakerTag.
+_COIN_TOSS_TEXT = (
+    "Order not decided: no tiebreaker rule separates these teams. "
+    "The final step is a coin toss, held outside this app."
+)
+
+
+def _tiebreaker_tag(standings_row: dict[str, Any]) -> str:
+    """Bordered "Tiebreaker" badge (e.g. "Pts +13") with the same CSS-only
+    hover tooltip as live's _buildTiebreakerTag: the server's
+    `tiebreaker_detail` sentence, or the fixed coin-toss note."""
+    tiebreaker = standings_row.get("tiebreaker")
     if not tiebreaker:
         return ""
-    return f'<span class="mdn-tag mdn-tag-outline">{escape(tiebreaker)}</span>'
+    detail = _COIN_TOSS_TEXT if tiebreaker == "Coin toss" else standings_row.get("tiebreaker_detail")
+    if not detail:
+        return f'<span class="mdn-tag mdn-tag-outline">{escape(tiebreaker)}</span>'
+    return (
+        f'<span class="mdn-tt-wrap"><span class="mdn-tag mdn-tag-outline">{escape(tiebreaker)}</span>'
+        f'<span class="mdn-tt-pop">{escape(detail)}</span></span>'
+    )
 
 
-def _division_table(teams: list[dict[str, Any]], team_link: TeamLink, logo: LogoRenderer) -> str:
+def _clinch_badge(cp_result: dict[str, Any] | None) -> str:
+    """Clinch/elimination badge for a GET /api/cp-clinch-all team entry, same
+    labels and styles as live's _createClinchBadge (empty for "alive"). The
+    CSS-only hover tooltip is kept, minus the solver timing details."""
+    if not cp_result:
+        return ""
+    status = cp_result.get("status")
+    if status == "clinched" and cp_result.get("clinched_homefield"):
+        cls, label, text = "mdn-tag-accent", "#1 SEED", "Clinched #1 seed (homefield advantage)"
+    elif status == "clinched" and cp_result.get("clinched_division"):
+        cls, label, text = "mdn-tag-accent-division", "DIVISION", "Clinched division title"
+    elif status == "clinched":
+        cls, label, text = "mdn-tag-win-o", "CLINCHED", "Clinched a playoff spot"
+    elif status == "eliminated":
+        cls, label, text = "mdn-tag-elim", "ELIMINATED", "Eliminated from playoff contention"
+    elif status == "inconclusive":
+        cls, label, text = (
+            "mdn-tag-outline-dashed", "PENDING", "Inconclusive — solver timed out before reaching a proof"
+        )
+    else:
+        return ""
+    return (
+        f'<span class="mdn-tt-wrap"><span class="mdn-tag {cls}" style="margin-left:6px">{label}</span>'
+        f'<span class="mdn-tt-pop">{escape(cp_result["team"])} — {text}</span></span>'
+    )
+
+
+def _format_games_behind(games_behind: float | None) -> str:
+    """Mirrors standings.js's formatGamesBehind: a dash for no deficit."""
+    return f"{games_behind:.1f}" if games_behind else "—"
+
+
+def _division_table(
+    teams: list[dict[str, Any]],
+    team_link: TeamLink,
+    logo: LogoRenderer,
+    cp_results: dict[str, dict[str, Any]],
+) -> str:
     rows = []
     for t in teams:
         leader_cls = ' class="mdn-leader"' if t.get("is_division_champion") else ""
         rows.append(
             f"<tr{leader_cls}>"
-            f'<td class="mdn-tm"><div class="mdn-team-cell">{_team_ref(t["team"], team_link, logo)}</div></td>'
+            f'<td class="mdn-tm"><div class="mdn-team-cell">{_team_ref(t["team"], team_link, logo)}'
+            f'{_clinch_badge(cp_results.get(t["team"]))}</div></td>'
             f'<td class="mdn-num">{t["wins"]}</td>'
             f'<td class="mdn-num">{t["losses"]}</td>'
             f'<td class="mdn-num">{t["ties"]}</td>'
             f'<td class="mdn-num">{t["win_percentage"]:.3f}</td>'
             f'<td class="mdn-num">{escape(t["division_record"])}</td>'
             f'<td class="mdn-num">{escape(t["conference_record"])}</td>'
-            f'<td class="mdn-num">{t["games_behind"]}</td>'
+            f'<td class="mdn-num">{_format_games_behind(t["games_behind"])}</td>'
             f'<td class="mdn-num">{t["strength"]:.3f}</td>'
-            f'<td>{_tiebreaker_tag(t.get("tiebreaker"))}</td>'
+            f'<td>{_tiebreaker_tag(t)}</td>'
             f"</tr>"
         )
     return (
@@ -316,10 +369,15 @@ def _division_table(teams: list[dict[str, Any]], team_link: TeamLink, logo: Logo
 # --- Standings ---------------------------------------------------------
 
 def render_standings_content(
-    conferences: dict[str, dict[str, list[dict[str, Any]]]], team_link: TeamLink, logo: LogoRenderer
+    conferences: dict[str, dict[str, list[dict[str, Any]]]],
+    team_link: TeamLink,
+    logo: LogoRenderer,
+    cp_results: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Conference header + 2-column division grid, mirroring
-    standings.js's buildConferenceSection/buildDivisionSection."""
+    standings.js's buildConferenceSection/buildDivisionSection. cp_results
+    (team → GET /api/cp-clinch-all entry) supplies the clinch/elimination
+    badges; without it the tables render badge-free."""
     parts = []
     for conf in _CONFERENCES:
         parts.append(_conf_head(conf, logo))
@@ -328,7 +386,7 @@ def render_standings_content(
             teams = conferences.get(conf, {}).get(div, [])
             parts.append(
                 f'<div><div class="mdn-div-lbl">{escape(div)}</div>'
-                f"{_division_table(teams, team_link, logo)}</div>"
+                f"{_division_table(teams, team_link, logo, cp_results or {})}</div>"
             )
         parts.append("</div>")
     return "".join(parts)
@@ -960,7 +1018,7 @@ def render_team_page_content(
         seed_text = f"Seed {seed}" if seed else ("Clinched playoff spot" if standings_row.get("is_playoff_team") else "Outside playoff picture")
         tiebreaker_html = ""
         if standings_row.get("tiebreaker"):
-            tiebreaker_html = f" {_tiebreaker_tag(standings_row['tiebreaker'])}"
+            tiebreaker_html = f" {_tiebreaker_tag(standings_row)}"
         body.append(
             '<div class="mdn-card" style="margin-bottom:20px">'
             '<div class="mdn-card-kicker">Standings</div>'
@@ -1058,6 +1116,7 @@ def render_combined_page(
     exported_at: datetime | None = None,
     wildcard_actual: dict[str, Any] | None = None,
     wildcard_simulated: dict[str, Any] | None = None,
+    cp_results: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """The single all-in-one export page. Team names are plain text (no
     links, no per-team sections) by explicit user decision -- a full
@@ -1072,7 +1131,7 @@ def render_combined_page(
             "", "", status, cutoff_week, sim_result,
         )
         + _section_divider("Standings")
-        + render_standings_content(conferences, no_link, logo)
+        + render_standings_content(conferences, no_link, logo, cp_results)
     )
     if wildcard_actual is not None:
         body += _collapsible_section(
@@ -1124,6 +1183,7 @@ def build_bundle_zip(
     exported_at: datetime | None = None,
     wildcard_actual: dict[str, Any] | None = None,
     wildcard_simulated: dict[str, Any] | None = None,
+    cp_results: dict[str, dict[str, Any]] | None = None,
 ) -> bytes:
     """Build the multi-file ZIP bundle: index + 4 section pages (3 if no
     simulation data was supplied) + one page per team, all linking to a
@@ -1170,7 +1230,7 @@ def build_bundle_zip(
                 "Standings",
                 _BACK_TO_INDEX_LINK
                 + _export_header("Standings", "", status, cutoff_week, sim_result)
-                + render_standings_content(conferences, bundle_team_link, logo),
+                + render_standings_content(conferences, bundle_team_link, logo, cp_results),
                 logo=logo, brand_href="index.html", css_href="styles.css", exported_at=exported_at,
             ),
         )

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-20
+
+### Fixed
+- **Playoff badges in the HTML export**: the Standings section of both exports (single page and ZIP) now shows the clinch/elimination badges (#1 Seed, Division, Clinched, Eliminated, Pending) next to the team names, as on the live Standings page. Previously they were missing
+- **Tiebreaker details in the HTML export**: hovering over a tiebreaker badge (e.g. "H2H") in the exports now shows the explanation, as on the live Standings page. Previously only the cursor changed to a question mark
+- **Tiebreaker tooltips cut off**: the tooltips in the Tiebreaker column now open towards the left, so they no longer run off the right edge of the page (live Standings page and HTML export)
+- **Misleading cursor on "Not eliminated" badges**: the Wild Card page and its export no longer show a question-mark cursor on these badges, which have no tooltip
+- **HTML export standings now match the live page more closely**: teams level with the division leader show "—" instead of "0.0" games behind, and team names in the single-page export are bold
+- **Clinching scenarios for teams at "<0.1%" or ">99.9%"**: the clinching scenarios solver is now available for every team that is not proven clinched or eliminated (e.g. the Colts after week 14 of 2026). Previously it was missing when the simulated probability was exactly 0% or 100%
+- **Clinching scenarios during a partly played week**: games of the cutoff week that have not been played yet now count as remaining. Previously the solver ignored them for every team, so its scenarios could be wrong or incomplete until the week was over
+- **"No path to playoffs" in sampled clinching results**: now reads "No path found in sampling", since sampling can miss rare paths
+- **Export Performance Data on Windows**: the export no longer fails and leaves an empty `solver-performance.md` behind. The file is now always written as UTF-8; the Windows default encoding lacks a character used in its header
+
 ## [1.5.4] - 2026-12-12
 
 ### Fixed
@@ -539,7 +552,8 @@ Full "Modernist" redesign of every page (flat red-on-white style, Bootstrap remo
 - Property-based test strategies using Hypothesis
 - 104 unit/integration tests passing
 
-[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.4...HEAD
+[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.5...HEAD
+[1.5.5]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.4...v1.5.5
 [1.5.4]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.3...v1.5.4
 [1.5.3]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.1...v1.5.2

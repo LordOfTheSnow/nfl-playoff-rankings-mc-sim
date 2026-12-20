@@ -985,8 +985,12 @@ function _showTeamDetail(teamName, results) {
     html += `</tbody></table></div>`;
   }
 
-  // Clinching scenarios - on-demand button (only for teams between 0% and 100%)
-  if (teamData.playoff_probability > 0 && teamData.playoff_probability < 100) {
+  // Clinching scenarios - on-demand button, unless the CP solver has proven
+  // the team clinched/eliminated. A simulated 0%/100% alone decides nothing
+  // (it shows as "<0.1%"/">99.9%").
+  const cpStatus = _simCpStatusFor(teamName);
+  const isDecided = (pctVal <= 0 && cpStatus === "eliminated") || (pctVal >= 100 && cpStatus === "clinched");
+  if (!isDecided) {
     html += `<div id="clinch-section-${_escapeHtml(teamName)}">
       <div class="mdn-card-kicker">Clinching scenarios</div>
       <div class="mdn-card-title" style="font-size:17px;margin-bottom:6px">Clinching Scenarios</div>
@@ -1201,7 +1205,9 @@ function _showTeamDetail(teamName, results) {
             (t) => t.team === teamName
           );
           if (teamResult) {
-            body.playoff_probability = teamResult.playoff_probability;
+            // Rounded to 0.1, so an undecided team can read exactly 0 or 100,
+            // which the solver would take as settled. Keep it just inside.
+            body.playoff_probability = Math.min(99.95, Math.max(0.05, teamResult.playoff_probability));
           }
         }
         const response = await fetch("/api/clinching-scenarios", {
@@ -1263,7 +1269,7 @@ function _renderClinchingResults(data) {
     if (rg.no_path) {
       html += `<div class="mdn-card" style="border-left:3px solid var(--mdn-accent-500);padding:12px 16px;margin-bottom:8px">
         <strong style="font-size:13px">Finish ${record}</strong>
-        <span class="mdn-tag mdn-tag-elim" style="margin-left:10px">No path to playoffs</span>
+        <span class="mdn-tag mdn-tag-elim" style="margin-left:10px">${data.exhaustive ? "No path to playoffs" : "No path found in sampling"}</span>
       </div>`;
       continue;
     }

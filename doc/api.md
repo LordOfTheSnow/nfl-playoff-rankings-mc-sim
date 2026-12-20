@@ -691,6 +691,12 @@ eliminated/clinched at the simulation's cutoff week (taken from the
 Simulated Wild Card data's `clinched`/`eliminated` flags), and "In the Hunt"
 lists every non-eliminated team below seed 7.
 
+The Standings section shows the same clinch/elimination badges as the live
+Standings page (#1 Seed, Division, Clinched, Eliminated, Pending), from the CP
+solver at the export's `cutoff_week`. If the solver is unavailable, the badges
+are left out. Clinch and tiebreaker badges have CSS-only hover tooltips; the
+tiebreaker ones show `GET /api/standings`'s `tiebreaker_detail` sentence.
+
 Every exported page (single page and every bundle page) opens with the live
 app's header — the NFL logo and "NFL PLAYOFF RANKINGS SIM" brand bar
 (without the interactive nav links/season selector) and the "not affiliated

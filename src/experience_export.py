@@ -434,7 +434,7 @@ def export_timings_to_file(timings: list[dict], output_path: str) -> int:
     # Read existing file and parse rows from OTHER platforms
     other_entries: list[SolverPerformanceEntry] = []
     if path.exists():
-        existing_content = path.read_text()
+        existing_content = path.read_text(encoding="utf-8", errors="replace")
         for line in existing_content.split("\n"):
             if line.startswith("| ") and "---" not in line and "CPU Model" not in line:
                 cols = [c.strip() for c in line.split("|")]
@@ -475,7 +475,7 @@ def export_timings_to_file(timings: list[dict], output_path: str) -> int:
     for entry, factor in paired:
         content += format_table_row(entry, factor)
 
-    path.write_text(content)
+    path.write_text(content, encoding="utf-8")
     return len(current_entries)
 
 
@@ -516,13 +516,13 @@ def export_solver_performance(
             path.parent.mkdir(parents=True, exist_ok=True)
 
         if path.exists():
-            existing_content = path.read_text()
+            existing_content = path.read_text(encoding="utf-8", errors="replace")
             new_content = _parse_and_insert_row(
                 existing_content, row, cpu_model, cpu_cores
             )
-            path.write_text(new_content)
+            path.write_text(new_content, encoding="utf-8")
         else:
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(_FILE_HEADER)
                 f.write(_TABLE_HEADER)
                 f.write(_TABLE_SEPARATOR)

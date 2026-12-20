@@ -766,3 +766,89 @@ def test_bundle_team_page_uses_cp_status() -> None:
         cp_status="alive",
     )
     assert "Playoff probability: &lt;0.1%" in page
+
+
+class TestClinchBadges:
+    """The exported standings carry the live page's clinch/elimination badges."""
+
+    @pytest.mark.parametrize(
+        "result, cls, label",
+        [
+            ({"status": "clinched", "clinched_homefield": True, "clinched_division": True}, "mdn-tag-accent", "#1 SEED"),
+            ({"status": "clinched", "clinched_division": True}, "mdn-tag-accent-division", "DIVISION"),
+            ({"status": "clinched"}, "mdn-tag-win-o", "CLINCHED"),
+            ({"status": "eliminated"}, "mdn-tag-elim", "ELIMINATED"),
+            ({"status": "inconclusive"}, "mdn-tag-outline-dashed", "PENDING"),
+        ],
+    )
+    def test_label_and_style_per_status(self, result: dict, cls: str, label: str) -> None:
+        html = export._clinch_badge({"team": "Bills", **result})
+        assert f'class="mdn-tag {cls}"' in html
+        assert f">{label}</span>" in html
+
+    @pytest.mark.parametrize("result", [None, {"team": "Bills", "status": "alive"}])
+    def test_no_badge_without_a_decided_status(self, result: dict | None) -> None:
+        assert export._clinch_badge(result) == ""
+
+    @pytest.mark.parametrize("cutoff_week", [None, 3])
+    def test_both_exports_show_badges_at_the_export_cutoff(
+        self, server_with_games: NFLSimulatorServer, monkeypatch: pytest.MonkeyPatch, cutoff_week: int | None
+    ) -> None:
+        paths = []
+
+        def fake_clinch_all(handler: NFLRequestHandler, path: str) -> None:
+            paths.append(path)
+            handler._send_json_response(200, {"conferences": {"AFC": [
+                {"team": "Bills", "status": "clinched", "clinched_division": True},
+                {"team": "Jets", "status": "eliminated"},
+            ], "NFC": []}})
+
+        monkeypatch.setattr(NFLRequestHandler, "_handle_get_cp_clinch_all", fake_clinch_all)
+        body = {"simulation_result": None, "cutoff_week": cutoff_week}
+
+        page = FakeHandler("/api/export/page", server_with_games, body)
+        page._handle_export_page()
+        bundle = FakeHandler("/api/export/bundle", server_with_games, body)
+        bundle._handle_export_bundle()
+        with zipfile.ZipFile(BytesIO(bundle.wfile.getvalue())) as zf:
+            standings = zf.read("export/standings.html").decode("utf-8")
+
+        for html in (page.wfile.getvalue().decode("utf-8"), standings):
+            assert html.count(">DIVISION</span>") == 1
+            assert html.count(">ELIMINATED</span>") == 1
+        expected = "/api/cp-clinch-all" + (f"?cutoff_week={cutoff_week}" if cutoff_week else "")
+        assert expected in paths
+
+
+class TestTiebreakerTag:
+    """Tiebreaker badges explain themselves on hover, like the live page's."""
+
+    def test_no_tag_without_a_tiebreaker(self) -> None:
+        assert export._tiebreaker_tag({"tiebreaker": ""}) == ""
+        assert export._tiebreaker_tag({}) == ""
+
+    def test_tooltip_shows_the_servers_detail_escaped(self) -> None:
+        html = export._tiebreaker_tag({"tiebreaker": "H2H", "tiebreaker_detail": "Head-to-head: A <b> beat C."})
+        assert ">H2H</span>" in html
+        assert '<span class="mdn-tt-pop">Head-to-head: A &lt;b&gt; beat C.</span>' in html
+
+    def test_coin_toss_has_its_own_explanation(self) -> None:
+        html = export._tiebreaker_tag({"tiebreaker": "Coin toss"})
+        assert "Order not decided" in html
+
+    def test_no_tooltip_wrapper_when_there_is_nothing_to_show(self) -> None:
+        # styles.css shows the "help" cursor only inside .mdn-tt-wrap.
+        html = export._tiebreaker_tag({"tiebreaker": "H2H"})
+        assert ">H2H</span>" in html
+        assert "mdn-tt-" not in html
+
+
+class TestLiveStandingsParity:
+    @pytest.mark.parametrize("gb, expected", [(None, "—"), (0, "—"), (0.0, "—"), (0.5, "0.5"), (3, "3.0")])
+    def test_games_behind_matches_live_format(self, gb: float | None, expected: str) -> None:
+        assert export._format_games_behind(gb) == expected
+
+    def test_unlinked_team_name_keeps_the_link_styling(self) -> None:
+        html = export._team_ref("Bills", lambda _name: None, export.make_inline_logo_renderer())
+        assert '<span class="mdn-team-link">Bills</span>' in html
+        assert "<a " not in html

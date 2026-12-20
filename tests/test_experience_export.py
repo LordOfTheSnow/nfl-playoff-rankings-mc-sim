@@ -402,3 +402,44 @@ class TestExportSolverPerformance:
         export_solver_performance(result, 3.47, output_path=str(output_file))
         assert output_file.exists()
         assert output_file.parent.exists()
+
+
+class TestWindowsDefaultEncoding:
+    """Windows' default text encoding (cp1252) can't represent the "←" in the
+    file header, so reads and writes must ask for UTF-8 explicitly."""
+
+    TIMINGS = [{
+        "ms_per_eval": 0.5, "method": "sampling", "relevant_games_count": 31,
+        "total_evals": 810000, "num_workers": 6, "recorded_at": "2026-12-20T12:00:00+00:00",
+    }]
+
+    @pytest.fixture(autouse=True)
+    def cp1252_default(self, monkeypatch):
+        import io
+
+        original = io.text_encoding
+        # pathlib resolves a missing encoding argument through this function
+        monkeypatch.setattr(
+            io, "text_encoding", lambda enc, *args: "cp1252" if enc is None else original(enc, *args)
+        )
+
+    @patch("src.experience_export.get_cpu_info", return_value=(6, "Test CPU"))
+    def test_export_replaces_the_empty_file_left_by_a_failed_one(self, _cpu, tmp_path):
+        from src.experience_export import _FILE_HEADER, export_timings_to_file
+
+        output = tmp_path / "solver-performance.md"
+        output.touch()
+        assert export_timings_to_file(self.TIMINGS, str(output)) == 1
+        content = output.read_text(encoding="utf-8")
+        assert content.startswith(_FILE_HEADER)
+        assert "| Test CPU | 6 | 31 |" in content
+
+    def test_rows_of_other_machines_survive_a_second_export(self, tmp_path):
+        from src.experience_export import export_timings_to_file
+
+        output = tmp_path / "solver-performance.md"
+        for cpu in ("First CPU", "Second CPU"):
+            with patch("src.experience_export.get_cpu_info", return_value=(6, cpu)):
+                export_timings_to_file(self.TIMINGS, str(output))
+        content = output.read_text(encoding="utf-8")
+        assert "| First CPU |" in content and "| Second CPU |" in content
