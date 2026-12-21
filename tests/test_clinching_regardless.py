@@ -1,8 +1,9 @@
 """A record only "clinches regardless" if every checked universe qualifies, for
-any number of samples, and after re-verification with full tiebreakers."""
+any number of samples, after re-verification with full tiebreakers, and only
+if the claim is then proven (no sample count can show it holds in every case)."""
 
 from datetime import date
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -14,16 +15,21 @@ GAME = Game(game_id="other", week=18, date=date(2026, 1, 3), home_team="Jets", a
 UNIVERSE = [("other", "Jets", False)]
 
 
-def _solve(num_samples: int, fast_hits: int, full_hits: int) -> dict:
+def _solve(num_samples: int, fast_hits: int, full_hits: int, proven: bool = True) -> dict:
     """Run one team record with a given number of qualifying samples per pass."""
+    prover = MagicMock()
+    prover.guarantees.return_value = proven
+    # Proven: none of the team's own results is needed (here it has none)
+    prover.minimal_guarantee.return_value = [] if proven else None
     with (
         patch.object(clinching, "_sample_qualifying_universes", return_value=[UNIVERSE] * fast_hits),
         patch.object(clinching, "_sample_qualifying_universes_full", return_value=[UNIVERSE] * full_hits),
         patch.object(clinching, "_check_universe", return_value=True),
         patch.object(clinching, "_check_universe_full", return_value=True),
+        patch.object(clinching, "ScenarioProver", return_value=prover),
     ):
         return clinching._process_team_record_batch(
-            ("Colts", [GAME], [([], 1, 0, 0)], [GAME], True, {}, num_samples, 50.0, 0.34, 0.005)
+            ("Colts", [GAME], [([], 1, 0, 0)], [GAME], True, {}, num_samples, 50.0, 0.34, 0.005, 17)
         )[0]
 
 
@@ -44,3 +50,9 @@ class TestClinchesRegardless:
         result = _solve(num_samples, num_samples, 0)
         assert result["clinches_regardless"] is False
         assert result["no_path"] is True
+
+    def test_not_when_unproven_even_if_every_sample_qualifies(self, num_samples: int) -> None:
+        result = _solve(num_samples, num_samples, num_samples, proven=False)
+        assert result["clinches_regardless"] is False
+        assert result["no_path"] is False
+        assert result["scenarios"] == []

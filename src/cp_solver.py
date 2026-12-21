@@ -150,6 +150,8 @@ class _PlayoffFieldModel:
 
         # team -> [(opponent, points expression)]
         self._results: dict[str, list[tuple[str, Any]]] = {t: [] for t in self._teams}
+        # open game_id -> (home team, away team, home win, away win, tie literals)
+        self._outcomes: dict[str, tuple[str, str, Any, Any, Any]] = {}
         self.num_games = 0
         self._add_games(all_games, cutoff_week)
 
@@ -189,6 +191,34 @@ class _PlayoffFieldModel:
     def require_not_top_seed(self, team: str) -> None:
         self.model.add(self._top_seed[team] == 0)
 
+    def outcome_literal(self, game_id: str, winner: str | None, is_tie: bool) -> Any | None:
+        """The literal "this open game ends this way", in the outcome-tuple
+        format of compute_standings' simulated_outcomes (a tie names the home
+        team as winner). None if the game isn't open or involves no team of
+        this conference, so its result can't change the playoff field."""
+        literals = self._outcomes.get(game_id)
+        if literals is None:
+            return None
+        home, _, home_win, away_win, tie = literals
+        if is_tie:
+            return tie
+        return home_win if winner == home else away_win
+
+    def require_record(self, team: str, wins: int, losses: int, ties: int) -> None:
+        """The team's open games end with exactly this many wins, losses and ties."""
+        own = [
+            (home_win, away_win, tie) if team == home else (away_win, home_win, tie)
+            for home, away, home_win, away_win, tie in self._outcomes.values()
+            if team in (home, away)
+        ]
+        if len(own) != wins + losses + ties:
+            raise ValueError(
+                f"{team} has {len(own)} open games, not {wins + losses + ties}"
+            )
+        if own:
+            self.model.add(sum(win for win, _, _ in own) == wins)
+            self.model.add(sum(tie for _, _, tie in own) == ties)
+
     # --- Records ---------------------------------------------------------
 
     def _add_games(self, all_games: list[Game], cutoff_week: int) -> None:
@@ -202,6 +232,7 @@ class _PlayoffFieldModel:
                     for kind in ("home", "away", "tie")
                 )
                 self.model.add_exactly_one(home_win, away_win, tie)
+                self._outcomes[game.game_id] = (home, away, home_win, away_win, tie)
                 home_points: Any = 2 * home_win + tie
                 away_points: Any = 2 * away_win + tie
                 self.num_games += 1
@@ -640,6 +671,132 @@ def solve_clinch(
         result.exhaustive = False
         result.error = "Solver timed out"
     return finish()
+
+
+Outcome = tuple[str, str | None, bool]
+
+
+class ScenarioProver:
+    """Proves that given results of open games guarantee a team a playoff spot.
+
+    One _PlayoffFieldModel in which the team misses the playoffs is built per
+    prover; to test a set of results, a copy gets them as constraints. If that
+    is INFEASIBLE, those results put the team in the playoffs whatever happens
+    in every other open game -- including games outside the set the caller
+    happened to look at. The model is a relaxation, so a proof holds for the
+    real rules, while a failed proof (or a timeout) proves nothing: callers
+    must then not claim a guarantee.
+
+    Results of games the model doesn't contain (no team of the conference
+    plays) can't change the field, so they are never needed.
+
+    Requires OR-Tools.
+    """
+
+    def __init__(
+        self,
+        team: str,
+        all_games: list[Game],
+        cutoff_week: int,
+        time_limit: float = 10.0,
+        record: tuple[int, int, int] | None = None,
+    ) -> None:
+        """With `record` (wins, losses, ties in the team's open games), every
+        proof only covers seasons in which the team finishes with that record:
+        the team's own results can then be left open like any other, and a
+        proof holds for every way of reaching the record that fits them."""
+        if not ORTOOLS_AVAILABLE:
+            raise RuntimeError(
+                "OR-Tools is not installed. Install with: pip install ortools>=9.9"
+            )
+        self._field = _PlayoffFieldModel(get_team_conference(team), all_games, cutoff_week)
+        self._field.require_playoffs(team, False)
+        if record is not None:
+            self._field.require_record(team, *record)
+        self._time_limit = time_limit
+        self._outcome_indices = [
+            lit.index for *_, home_win, away_win, tie in self._field._outcomes.values()
+            for lit in (home_win, away_win, tie)
+        ]
+        # Fixing more results only makes missing harder, so any superset of a
+        # proven set is proven, and any set an earlier solution (a season in
+        # which the team misses) agrees with is not: both skip a solve.
+        self._proven_sets: list[frozenset[int]] = []
+        self._solutions: list[frozenset[int]] = []
+        self.solves = 0
+
+    def _literals(self, outcomes: list[Outcome]) -> list[tuple[Outcome, Any]]:
+        pairs = []
+        for outcome in outcomes:
+            literal = self._field.outcome_literal(*outcome)
+            if literal is not None:
+                pairs.append((outcome, literal))
+        return pairs
+
+    def _proven(self, literals: list[Any]) -> bool:
+        """True if fixing all these literals makes missing the playoffs infeasible."""
+        key = frozenset(lit.index for lit in literals)
+        if any(proven <= key for proven in self._proven_sets):
+            return True
+        if any(key <= solution for solution in self._solutions):
+            return False
+        # Fixed as constraints of a copy rather than passed as assumptions,
+        # so presolve can use them: several times faster.
+        model = self._field.model.clone()
+        model.add_bool_and([model.get_bool_var_from_proto_index(i) for i in key])
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = self._time_limit
+        # Callers already run one prover per worker process.
+        solver.parameters.num_workers = 1
+        self.solves += 1
+        status = solver.solve(model)
+        if status == cp_model.INFEASIBLE:
+            self._proven_sets.append(key)
+            return True
+        if status in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+            values = solver.response_proto.solution
+            self._solutions.append(frozenset(i for i in self._outcome_indices if values[i]))
+        return False
+
+    def guarantees(self, outcomes: list[Outcome]) -> bool:
+        """True if these results are proven to put the team in the playoffs."""
+        return self._proven([lit for _, lit in self._literals(outcomes)])
+
+    def minimal_guarantee(
+        self, required: list[Outcome], optional: list[Outcome]
+    ) -> list[Outcome] | None:
+        """Shrink `optional` to a subset that, with `required`, still provably
+        guarantees the spot, or None if even all of `optional` doesn't.
+
+        Uses QuickXplain (divide and conquer: try to do without half of the
+        results at once), which needs far fewer solves than dropping them one
+        at a time when most results can go. Every result left is needed: the
+        prover can't do without any one of them.
+        """
+        fixed = [lit for _, lit in self._literals(required)]
+        candidates = self._literals(optional)
+        if not self._proven(fixed + [lit for _, lit in candidates]):
+            return None
+
+        def explain(
+            background: list[Any], grew: bool, part: list[tuple[Outcome, Any]]
+        ) -> list[tuple[Outcome, Any]]:
+            """Minimal subset of `part` that, with `background`, is proven
+            (given that all of `part` with it is)."""
+            if grew and self._proven(background):
+                return []
+            if len(part) == 1:
+                return part
+            first, second = part[: len(part) // 2], part[len(part) // 2:]
+            from_second = explain(background + [lit for _, lit in first], True, second)
+            from_first = explain(
+                background + [lit for _, lit in from_second], bool(from_second), first,
+            )
+            return from_first + from_second
+
+        if not candidates:
+            return []
+        return [o for o, _ in explain(fixed, True, candidates)]
 
 
 def _solve_clinch_worker(

@@ -155,7 +155,7 @@ Both `POST /api/simulate` and `POST /api/clinching-scenarios` accept an explicit
 
 ## Clinching Scenarios Solver
 
-When viewing simulation results, clicking a team shows a "Clinching Scenarios" button, unless the CP solver has proven the team clinched or eliminated (a team at "<0.1%" or ">99.9%" is still undecided and gets the button). This computes all minimal sets of game-outcome conditions that guarantee the team a playoff spot. Available after week 14 only.
+When viewing simulation results, clicking a team shows a "Clinching Scenarios" button, unless the CP solver has proven the team clinched or eliminated (a team at "<0.1%" or ">99.9%" is still undecided and gets the button). This computes minimal sets of game-outcome conditions that guarantee the team a playoff spot. Every scenario shown is proven: the team makes the playoffs whatever happens in all the games the scenario doesn't name. Available after week 14 only.
 
 Games up to the cutoff week that haven't been played yet (a partly played week) count as remaining, as in the Monte Carlo simulation and the CP solver. Sampling can miss rare paths, so for a record without a hit it reports "No path found in sampling"; only enumeration reports "No path to playoffs".
 
@@ -189,8 +189,8 @@ Games up to the cutoff week that haven't been played yet (a partly played week) 
                            │
                            ▼
 ┌──────────────────────────────────────────────────────────────────┐
-│ 5. Reduce to strictly minimal condition sets                     │
-│    (every condition is necessary — removing any one breaks it)   │
+│ 5. Shrink to proven, minimal condition sets (CP-SAT, see below)  │
+│    (every condition is needed — without any one, not proven)     │
 └──────────────────────────┬───────────────────────────────────────┘
                            │
                            ▼
@@ -199,20 +199,40 @@ Games up to the cutoff week that haven't been played yet (a partly played week) 
 └──────────────────────────────────────────────────────────────────┘
 ```
 
+### Proving and shrinking scenarios (step 5)
+
+A qualifying universe only shows that the team gets in with *those* results. To turn it into a scenario, results are dropped that aren't needed, and a result may only be dropped if the remaining ones still guarantee the spot **for every outcome of every other open game** — including games outside the relevant set.
+
+Testing one flipped game at a time inside the universe (what the solver used to do) can't show that: results that only matter together all look unnecessary on their own. For example, Colts 2026 after week 14 were shown "Colts win out, Steelers lose out, Jaguars beat the Texans", yet the Raiders winning their four games still put the 8-9 Colts out — no single Raiders game made the difference.
+
+Instead, each universe is shrunk with `ScenarioProver` (`src/cp_solver.py`), built on the CP solver's playoff-field model (next section), with the team required to *miss* the playoffs — and to finish with the record group's W-L-T.
+
+That record constraint is what lets the team's **own results** be shrunk like any other: a record such as 3-1 can be reached several ways (which game is lost), and a scenario is shown for the whole "Finish 3-1" group. So an own result is dropped only if the scenario still holds for every way of reaching 3-1 without it; the ones that matter stay as the scenario's `team_conditions` (e.g. Patriots 2026 after week 14: some 3-1 scenarios need the loss *not* to be against the Chiefs, so they name "Patriots beat Chiefs"). Previously a scenario found for one way of reaching a record was shown for all of them.
+
+1. Other games' results that make the team miss when flipped alone (checked with the full tiebreakers in `standings.py`) are kept without a solve. This can only add conditions; the final set is still proven as a whole.
+2. The universe is accepted only if fixing all its results makes "team misses" infeasible. Because the model is a relaxation, that is a proof for the real rules; if it can't be proven (e.g. the spot depends on a tiebreaker the model doesn't encode, like strength of victory), the universe yields no scenario rather than an unproven one.
+3. The remaining results are shrunk with QuickXplain (try dropping half of them at once, recurse), keeping a drop only if still proven. Fixing fewer results only makes missing easier, so every result left is needed.
+
+"Clinches regardless" is proven the same way: when every sampled universe of an own-result combination qualifies, its own results are shrunk on their own. If none is needed, the whole record clinches regardless; otherwise the result is a scenario made only of own-game conditions. All sampled universes qualifying is no longer enough.
+
+Each test copies the model and fixes the results as constraints (much faster than solver assumptions, as presolve can use them). Supersets of proven sets and sets an earlier "team misses" solution satisfies are answered without a solve. Universes a scenario already found holds in are skipped, and at most `MAX_PROOF_ATTEMPTS` (5) universes per own-result combination are shrunk from scratch. All combinations of one record run in the same worker with one prover, and scenarios found for the record's other combinations are tried first: if one holds in a universe and is proven, only that small set is shrunk.
+
 ### How to Read the Results
 
 - Results are grouped by the team's possible finish (e.g., "Finish 3-1" means the team wins 3 and loses 1 of their remaining games)
-- Each scenario within a group lists the specific other-game outcomes required
+- Each scenario within a group lists the specific game outcomes required: first the team's own games whose result matters (filled tags), then other teams' games. The rest of the record can come from any of the team's other games
 - **Fewer conditions = simpler path** — scenarios are sorted simplest first
 - **"No path to playoffs"** means no combination of other results can save the team with that record
 - **"Clinches regardless"** means the team's own record alone is enough, no matter what else happens
-- **"Possible, but not guaranteed"** means the team qualifies in some of the checked cases with that record, but no specific set of other results could be named
+- **"Possible, but not guaranteed — no proven set of results found"** means the team qualifies in some of the checked cases with that record, but no set of other results could be proven to guarantee it — typically a long shot whose paths are rare in the sample or depend on tiebreakers the proof model doesn't encode (strength of victory/schedule). Hovering the tag explains this
 
 ### Limitations
 
 - Only available after week 14 (hard gate) — earlier in the season the game space is too large for useful results
 - When Monte Carlo sampling is used (> 13 relevant games), results may not be exhaustive
 - Ties are included as possible outcomes, which increases the combinatorial space
+- Scenarios are minimal as far as the CP model can tell. Where the spot hinges on a tiebreaker the model doesn't encode, a scenario may name more results than strictly needed, or none may be found ("Possible, but not guaranteed") — but a scenario shown is never wrong
+- At most 5 universes per own-result combination are shrunk from scratch, so long shots with many distinct paths show a selection, not all of them
 
 ---
 
