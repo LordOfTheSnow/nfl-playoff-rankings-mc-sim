@@ -516,7 +516,7 @@ Preflight estimate for clinching scenarios — returns the problem size without 
 
 ### `POST /api/clinching-scenarios`
 
-Computes all minimal game-outcome sets that guarantee a team a playoff spot.
+Computes minimal game-outcome sets that guarantee a team a playoff spot. Each returned scenario (and `clinches_regardless`) is proven with CP-SAT to hold for every outcome of all games it doesn't name — see [Algorithms](algorithms.md#proving-and-shrinking-scenarios-step-5).
 
 **Request body:**
 
@@ -567,6 +567,16 @@ Computes all minimal game-outcome sets that guarantee a team a playoff spot.
       ],
       "scenarios": [
         {
+          "team_conditions": [
+            {
+              "game_id": "401671250",
+              "week": 17,
+              "home_team": "Packers",
+              "away_team": "Lions",
+              "required_winner": "Lions",
+              "is_tie": false
+            }
+          ],
           "conditions": [
             {
               "game_id": "401671299",
@@ -577,7 +587,7 @@ Computes all minimal game-outcome sets that guarantee a team a playoff spot.
               "is_tie": false
             }
           ],
-          "num_conditions": 1
+          "num_conditions": 2
         }
       ],
       "no_path": false
@@ -589,6 +599,13 @@ Computes all minimal game-outcome sets that guarantee a team a playoff spot.
   "contenders": ["Lions", "Vikings", "Packers", "Bears", "Commanders"]
 }
 ```
+
+Each scenario holds for **every way of reaching its record group's W-L-T that fits its `team_conditions`**, whatever happens in all games it doesn't name. In the example: any 3-1 finish in which the Lions win at Green Bay qualifies, provided the Seahawks beat the Vikings; which of the other three games is the loss doesn't matter.
+
+- `team_conditions` — results of the team's own games the scenario needs (only those that matter; often empty). Listed before `conditions` in the UI, as filled tags.
+- `conditions` — results of other teams' games.
+- `num_conditions` — `len(team_conditions) + len(conditions)`. A group whose only scenario has `num_conditions: 0` clinches regardless of other outcomes.
+- `team_games` — one example way of reaching the record (the first own-result combination checked); scenarios are not tied to it.
 
 ---
 

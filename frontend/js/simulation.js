@@ -995,7 +995,7 @@ function _showTeamDetail(teamName, results) {
       <div class="mdn-card-kicker">Clinching scenarios</div>
       <div class="mdn-card-title" style="font-size:17px;margin-bottom:6px">Clinching Scenarios</div>
       <p style="font-size:13px;opacity:0.65;margin:0 0 10px">
-        Find all game-outcome combinations that guarantee ${_escapeHtml(teamName)} a playoff spot.
+        Find game-outcome combinations that are proven to guarantee ${_escapeHtml(teamName)} a playoff spot.
       </p>
       <p id="clinch-estimate-text" style="font-size:12.5px;margin:0 0 16px"></p>
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:22px">
@@ -1274,7 +1274,10 @@ function _renderClinchingResults(data) {
       continue;
     }
 
-    html += `<div class="mdn-card" style="padding:0;margin-bottom:14px;overflow:hidden">
+    // Without scenarios the card only holds the "Possible, but not guaranteed"
+    // tag, whose tooltip must not be clipped by the card.
+    const clip = rg.scenarios.length > 0 ? ";overflow:hidden" : "";
+    html += `<div class="mdn-card" style="padding:0;margin-bottom:14px${clip}">
       <div style="padding:10px 16px;border-bottom:1px solid var(--mdn-divider)">
         <strong style="font-size:13px">Finish ${record}</strong>
         <span style="font-size:11.5px;opacity:0.6;margin-left:10px">
@@ -1284,9 +1287,10 @@ function _renderClinchingResults(data) {
       <div style="padding:12px 16px">`;
 
     // A true clinch is a scenario with zero conditions. No scenario at all
-    // only means no specific set of results could be named.
+    // only means no set of results could be proven to guarantee the spot.
     if (rg.scenarios.length === 0) {
-      html += `<span class="mdn-tag mdn-tag-outline">Possible, but not guaranteed — no specific set of results found</span>`;
+      html += `<span class="mdn-tt-wrap"><span class="mdn-tag mdn-tag-outline">Possible, but not guaranteed — no proven set of results found</span>` +
+        `<span class="mdn-tt-pop">The team qualifies in some simulated seasons with this record, but no set of other results could be proven to guarantee it (e.g. because it depends on later tiebreakers such as strength of victory).</span></span>`;
     } else {
       const autoClinch = rg.scenarios.some((s) => s.num_conditions === 0);
       const condScenarios = rg.scenarios.filter((s) => s.num_conditions > 0);
@@ -1300,20 +1304,31 @@ function _renderClinchingResults(data) {
       // auto-sizing to its own row. The # column is rowspan'd to group each
       // scenario's conditions.
       if (condScenarios.length > 0) {
+        // A scenario holds for every way of reaching this record that fits
+        // its own-game conditions (filled tags); only those that matter are named.
+        if (condScenarios.some((s) => (s.team_conditions || []).length > 0)) {
+          html += `<p style="font-size:12px;opacity:0.7;margin:0 0 8px">
+            Filled tags are ${_escapeHtml(data.team)}' own games. The rest of the ${record} record can come from any of its other games.
+          </p>`;
+        }
         html += `<table class="mdn-led-table" style="${autoClinch ? "margin-top:10px" : ""}">
           <thead><tr><th style="width:36px" class="mdn-num">#</th><th>Week</th><th>Game</th><th>Needed</th></tr></thead>
           <tbody>`;
         for (let i = 0; i < condScenarios.length; i++) {
           const scenario = condScenarios[i];
-          for (let c_idx = 0; c_idx < scenario.conditions.length; c_idx++) {
-            const c = scenario.conditions[c_idx];
+          const rows = [
+            ...(scenario.team_conditions || []).map((c) => ({ c, own: true })),
+            ...scenario.conditions.map((c) => ({ c, own: false })),
+          ];
+          for (let c_idx = 0; c_idx < rows.length; c_idx++) {
+            const { c, own } = rows[c_idx];
             const neededTag = c.is_tie
-              ? `<span class="mdn-tag mdn-tag-tie">Tie</span>`
-              : `<span class="mdn-tag mdn-tag-win-o">${_escapeHtml(c.required_winner)} win</span>`;
+              ? `<span class="mdn-tag mdn-tag-tie${own ? " mdn-tag-own" : ""}">Tie</span>`
+              : `<span class="mdn-tag ${own ? "mdn-tag-accent mdn-tag-own" : "mdn-tag-win-o"}">${_escapeHtml(c.required_winner)} win</span>`;
             const rowStyle = c_idx === 0 && i > 0 ? ' style="border-top:2px solid var(--mdn-divider-strong)"' : "";
             html += `<tr${rowStyle}>`;
             if (c_idx === 0) {
-              html += `<td class="mdn-num" rowspan="${scenario.conditions.length}" style="opacity:0.6;vertical-align:middle">${i + 1}</td>`;
+              html += `<td class="mdn-num" rowspan="${rows.length}" style="opacity:0.6;vertical-align:middle">${i + 1}</td>`;
             }
             html += `<td>${c.week}</td>
               <td>${_escapeHtml(c.home_team)} vs ${_escapeHtml(c.away_team)}</td>

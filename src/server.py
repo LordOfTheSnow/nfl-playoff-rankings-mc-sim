@@ -1358,9 +1358,8 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
                 }
                 for c in rg.team_games
             ]
-            scenarios = []
-            for s in rg.scenarios:
-                conditions = [
+            def serialize_conditions(conditions: list[Any]) -> list[dict[str, Any]]:
+                return [
                     {
                         "game_id": c.game_id,
                         "week": c.week,
@@ -1369,12 +1368,17 @@ class NFLRequestHandler(BaseHTTPRequestHandler):
                         "required_winner": c.required_winner,
                         "is_tie": c.is_tie,
                     }
-                    for c in s.conditions
+                    for c in conditions
                 ]
-                scenarios.append({
-                    "conditions": conditions,
+
+            scenarios = [
+                {
+                    "team_conditions": serialize_conditions(s.team_conditions),
+                    "conditions": serialize_conditions(s.conditions),
                     "num_conditions": s.num_conditions,
-                })
+                }
+                for s in rg.scenarios
+            ]
             record_groups.append({
                 "wins": rg.wins,
                 "losses": rg.losses,

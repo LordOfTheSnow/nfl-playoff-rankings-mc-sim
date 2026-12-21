@@ -1,7 +1,7 @@
 """Clinching scenarios solver for NFL playoff qualification.
 
-Finds ALL minimal sets of game-outcome conditions that guarantee a team
-makes the playoffs. Replaces both the old Playoff Path Analysis (Monte Carlo)
+Finds minimal sets of game-outcome conditions that guarantee a team makes
+the playoffs, each proven with CP-SAT (see ScenarioProver). Replaces both the old Playoff Path Analysis (Monte Carlo)
 and the Guaranteed Path Solver (combinatorial).
 
 Algorithm (hybrid):
@@ -12,7 +12,8 @@ Algorithm (hybrid):
    a. If relevant other games <= 13: full enumeration (3 outcomes: W/L/T)
    b. If > 13: Monte Carlo fallback (10,000 strength-weighted samples)
 5. Extract qualifying universes (team makes playoffs)
-6. Reduce to strictly minimal condition sets (capped at 200 universes)
+6. Shrink each to a proven, minimal condition set (ScenarioProver; capped
+   at MAX_PROOF_ATTEMPTS universes per record combo)
 7. Sort by fewest conditions first
 
 Available once MIN_WEEKS_REMAINING_FOR_CLINCHING weeks remain before the
@@ -38,7 +39,7 @@ from dataclasses import dataclass, field
 from multiprocessing import Pool
 from typing import Any, TYPE_CHECKING
 
-from src.cp_solver import _is_open
+from src.cp_solver import ScenarioProver, _is_open
 from src.data_client import Game, GameStatus, derive_season_weeks
 from src.nfl_teams import NFL_TEAMS, get_team_conference
 from src.simulator import SimulationConfig, _simulate_game_standalone
@@ -60,6 +61,12 @@ MC_SAMPLES = 10_000
 # Max qualifying universes to process for minimality reduction per record.
 # Minimality testing is expensive: 2 standings calls per condition per universe.
 MAX_QUALIFYING_FOR_MINIMALITY = 200
+
+# Max universes per record that are shrunk with the CP prover (each costs
+# about ten solves of ~0.1-0.2 s). Universes a scenario already found holds in
+# are skipped without counting, so this caps the scenarios per record, which
+# matters for long shots: they have many distinct, long scenarios.
+MAX_PROOF_ATTEMPTS = 5
 
 # Tie probability and default noise for strength-weighted sampling — sourced
 # from SimulationConfig so this solver can't silently drift from the main
@@ -105,18 +112,33 @@ class ClinchingCondition:
 class ClinchingScenario:
     """A minimal set of conditions that guarantees playoff qualification.
 
-    Every condition is necessary — removing any one breaks the guarantee.
+    Proven to hold whatever happens in every other open game, for every way
+    of reaching the record group's W-L-T that fits `team_conditions`; every
+    condition is needed, in that without any one of them the guarantee can't
+    be proven.
 
     Attributes:
-        conditions: List of required game outcomes (external games only).
-        num_conditions: Number of conditions (for sorting).
+        conditions: Required outcomes of other teams' games.
+        team_conditions: Required outcomes of the team's own games -- only
+            those that matter; the rest of the record can come from any of
+            the team's other games.
+        num_conditions: Number of conditions of both kinds (for sorting).
     """
 
     conditions: list[ClinchingCondition] = field(default_factory=list)
     num_conditions: int = 0
+    team_conditions: list[ClinchingCondition] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        self.num_conditions = len(self.conditions)
+        self.num_conditions = len(self.conditions) + len(self.team_conditions)
+
+
+def _scenario_fingerprint(scenario: ClinchingScenario) -> frozenset[tuple[str, int]]:
+    """(game_id, 0 = home win / 1 = away win / 2 = tie) of every condition."""
+    return frozenset(
+        (c.game_id, 2 if c.is_tie else (0 if c.required_winner == c.home_team else 1))
+        for c in scenario.team_conditions + scenario.conditions
+    )
 
 
 @dataclass
@@ -541,102 +563,140 @@ def _sample_qualifying_universes_full(
     return qualifying
 
 
+def _outcome_key(game: Game, outcome: tuple[str, str | None, bool]) -> tuple[str, int]:
+    """(game_id, 0 = home win / 1 = away win / 2 = tie) for comparing outcomes."""
+    _, winner, is_tie = outcome
+    return (game.game_id, 2 if is_tie else (0 if winner == game.home_team else 1))
+
+
 def _extract_minimal_scenarios(
     team: str,
     fixed_games: list[Game],
     team_outcomes: list[tuple[str, str | None, bool]],
     other_games: list[Game],
     qualifying_universes: list[list[tuple[str, str | None, bool]]],
-    use_full_tiebreakers: bool = False,
+    prover: ScenarioProver,
+    known: list[frozenset[tuple[str, int]]] | None = None,
 ) -> list[ClinchingScenario]:
-    """Extract strictly minimal condition sets from qualifying universes.
+    """Reduce qualifying universes to proven, minimal condition sets.
 
-    For each qualifying universe, reduce to the minimal subset of conditions
-    that are individually necessary (removing any one causes the team to miss
-    the playoffs in at least one possible other-game combination).
+    A scenario must *guarantee* the spot: the team qualifies whatever happens
+    in every game it doesn't name. Testing a universe one flipped game at a
+    time can't show that -- results that only matter together (a rival
+    winning out) would all be dropped -- so each universe is shrunk with
+    ScenarioProver: a result is dropped only if the rest is still proven to
+    suffice for every outcome of all other open games. A universe the prover
+    can't certify yields no scenario at all, so no guarantee is ever claimed
+    that isn't proven.
 
-    Then deduplicate to get unique minimal scenarios.
+    The team's own results are shrunk the same way: `prover` must be built
+    for this combo's record, so leaving one of them open still keeps the
+    record. A scenario then holds for every way of reaching the record that
+    fits its `team_conditions` -- which is what its record group shows.
+
+    Before asking the prover, a result of another game is kept without a
+    solve if flipping it alone already makes the team miss under the full
+    tiebreakers: the prover could (practically) never drop it either. This
+    can only add conditions, never a false guarantee -- the final set is
+    still proven as a whole.
+
+    Scenarios found for the record's other own-result combinations (`known`,
+    shared by the caller and extended here) often hold for this one too: one
+    that holds in a universe is tried first, and if it is proven, only it is
+    shrunk -- a few solves instead of a whole universe's worth.
 
     Args:
         team: Target team name.
         fixed_games: All season games.
         team_outcomes: Simulated outcomes for the team's remaining games.
-        other_games: Relevant other remaining games.
+        other_games: Relevant other remaining games, in universe order.
         qualifying_universes: List of qualifying other-outcome combinations.
-        use_full_tiebreakers: If True, use full NFL tiebreaker resolution for
-            the necessity check (slower but required when qualifying universes
-            were found via full tiebreakers).
+        prover: ScenarioProver for this team, cutoff and combo's record.
+        known: Scenarios (as _outcome_key sets) found so far for the same
+            record; new ones are appended.
 
     Returns:
         List of unique ClinchingScenario objects, sorted by fewest conditions.
+        A scenario without any condition means the record clinches regardless.
     """
-    if not qualifying_universes:
-        return []
-
-    # Cap universes processed — minimality testing is O(n_conditions) standings
-    # calls per universe, which gets expensive with many qualifying universes.
-    universes_to_process = qualifying_universes[:MAX_QUALIFYING_FOR_MINIMALITY]
-
-    # Select the appropriate universe checker
-    checker = _check_universe_full if use_full_tiebreakers else _check_universe
-
-    game_lookup = {g.game_id: g for g in other_games}
-    seen_scenarios: set[frozenset[tuple[str, int]]] = set()
+    if known is None:
+        known = []
+    game_lookup = {g.game_id: g for g in fixed_games}
+    team_games = [game_lookup[game_id] for game_id, _, _ in team_outcomes]
+    team_ids = {g.game_id for g in team_games}
+    found: list[frozenset[tuple[str, int]]] = []
     scenarios: list[ClinchingScenario] = []
+    attempts = 0
 
-    for universe in universes_to_process:
-        necessary_indices: list[int] = []
+    def condition(game: Game, outcome: tuple[str, str | None, bool]) -> ClinchingCondition:
+        return ClinchingCondition(
+            game_id=game.game_id,
+            week=game.week,
+            home_team=game.home_team,
+            away_team=game.away_team,
+            required_winner=outcome[1] if not outcome[2] else None,
+            is_tie=outcome[2],
+        )
 
-        for i in range(len(universe)):
-            game = other_games[i]
-            is_necessary = False
+    def add(kept: list[tuple[str, str | None, bool]], pairs: list[tuple[Game, Any]]) -> None:
+        kept_ids = {game_id for game_id, _, _ in kept}
+        chosen = [(g, o) for g, o in pairs if o[0] in kept_ids]
+        fingerprint = frozenset(_outcome_key(g, o) for g, o in chosen)
+        if fingerprint in found:
+            return
+        found.append(fingerprint)
+        if fingerprint not in known:
+            known.append(fingerprint)
+        scenarios.append(ClinchingScenario(
+            conditions=[condition(g, o) for g, o in chosen if g.game_id not in team_ids],
+            team_conditions=[condition(g, o) for g, o in chosen if g.game_id in team_ids],
+        ))
 
-            for alt_outcome_idx in range(3):
-                alt_outcome = _outcome_for_game(game, alt_outcome_idx)
-                if alt_outcome == universe[i]:
-                    continue
-
-                modified = list(universe)
-                modified[i] = alt_outcome
-
-                if not checker(team, fixed_games, team_outcomes, modified):
-                    is_necessary = True
-                    break
-
-            if is_necessary:
-                necessary_indices.append(i)
-
-        fingerprint_parts: list[tuple[str, int]] = []
-        conditions: list[ClinchingCondition] = []
-
-        for idx in necessary_indices:
-            game = game_lookup[universe[idx][0]]
-            game_id, winner, is_tie = universe[idx]
-            if is_tie:
-                otype = 2
-            elif winner == game.home_team:
-                otype = 0
-            else:
-                otype = 1
-            fingerprint_parts.append((game_id, otype))
-
-            conditions.append(ClinchingCondition(
-                game_id=game_id,
-                week=game.week,
-                home_team=game.home_team,
-                away_team=game.away_team,
-                required_winner=winner if not is_tie else None,
-                is_tie=is_tie,
-            ))
-
-        fingerprint = frozenset(fingerprint_parts)
-        if fingerprint in seen_scenarios:
+    for universe in qualifying_universes[:MAX_QUALIFYING_FOR_MINIMALITY]:
+        pairs = list(zip(team_games, team_outcomes)) + list(zip(other_games, universe))
+        by_key = {_outcome_key(g, o): o for g, o in pairs}
+        # A scenario already found holds in this universe: shrinking it would
+        # mostly rediscover the same scenario, at the cost of many solves.
+        if any(f <= by_key.keys() for f in found):
             continue
-        seen_scenarios.add(fingerprint)
 
-        scenario = ClinchingScenario(conditions=conditions)
-        scenario.num_conditions = len(conditions)
-        scenarios.append(scenario)
+        reused = next((
+            candidate for candidate in known
+            if candidate <= by_key.keys()
+            and prover.guarantees([by_key[k] for k in candidate])
+        ), None)
+        if reused is not None:
+            kept = prover.minimal_guarantee([], [by_key[k] for k in reused])
+            if kept is not None:
+                add(kept, pairs)
+                continue
+
+        if attempts == MAX_PROOF_ATTEMPTS:
+            break
+        attempts += 1
+        # Fails fast (one solve) on a universe the prover can't certify,
+        # before the single-flip checks below.
+        if not prover.guarantees(team_outcomes + universe):
+            continue
+
+        needed: list[tuple[str, str | None, bool]] = []
+        optional: list[tuple[str, str | None, bool]] = list(team_outcomes)
+        for i, (game, outcome) in enumerate(zip(other_games, universe)):
+            flips = (_outcome_for_game(game, k) for k in range(3))
+            if any(
+                _outcome_key(game, alt) != _outcome_key(game, outcome)
+                and not _check_universe_full(
+                    team, fixed_games, team_outcomes, universe[:i] + [alt] + universe[i + 1:],
+                )
+                for alt in flips
+            ):
+                needed.append(outcome)
+            else:
+                optional.append(outcome)
+
+        kept = prover.minimal_guarantee(needed, optional)
+        if kept is not None:
+            add(needed + kept, pairs)
 
     scenarios.sort(key=lambda s: s.num_conditions)
     return scenarios
@@ -657,14 +717,7 @@ def _remove_dominated_scenarios(scenarios: list[ClinchingScenario]) -> list[Clin
     if len(scenarios) <= 1:
         return scenarios
 
-    # Build fingerprint sets for efficient subset checking
-    fps: list[frozenset[tuple[str, int]]] = []
-    for s in scenarios:
-        fp = frozenset(
-            (c.game_id, 2 if c.is_tie else (0 if c.required_winner == c.home_team else 1))
-            for c in s.conditions
-        )
-        fps.append(fp)
+    fps = [_scenario_fingerprint(s) for s in scenarios]
 
     # Check each scenario against all simpler ones (fewer conditions)
     keep: list[bool] = [True] * len(scenarios)
@@ -687,24 +740,37 @@ def _process_team_record_batch(args: tuple) -> list[dict[str, Any]]:
     Args:
         args: Tuple of (team, fixed_games, team_record_combos, other_games,
               use_sampling, strengths, num_samples, playoff_probability, noise,
-              tie_probability)
+              tie_probability, cutoff_week)
 
     Returns:
         List of serialized RecordGroup dicts.
     """
-    team, fixed_games, team_record_combos, other_games, use_sampling, strengths, num_samples, playoff_probability, noise, tie_probability = args
+    team, fixed_games, team_record_combos, other_games, use_sampling, strengths, num_samples, playoff_probability, noise, tie_probability, cutoff_week = args
     results = []
+
+    # One prover per record, built on first use: every guarantee reported
+    # below must be proven by it. Proofs cover every way of reaching the
+    # record, since that's how a record group presents its scenarios.
+    provers: dict[tuple[int, int, int], ScenarioProver] = {}
+    # Scenarios found so far per record, tried first for its next combos
+    known: dict[tuple[int, int, int], list[frozenset[tuple[str, int]]]] = {}
+
+    def get_prover(record: tuple[int, int, int]) -> ScenarioProver:
+        if record not in provers:
+            provers[record] = ScenarioProver(team, fixed_games, cutoff_week, record=record)
+        return provers[record]
 
     # One RNG per worker for strength-weighted sampling. Unseeded is safe
     # under multiprocessing: CPython reseeds the global `random` instance
     # from fresh OS entropy on fork (see doc/clinching-solver-consolidation.md).
     rng = random.Random()
 
-    # Determine the maximum possible wins across all combos to limit
-    # expensive full-tiebreaker retries to only the best records.
-    # Only the highest-win records have a realistic chance of qualifying
-    # via tiebreakers.
-    max_combo_wins = max((w for _, w, _, _ in team_record_combos), default=0)
+    # The maximum possible wins (every remaining game), to limit expensive
+    # full-tiebreaker retries to only the best records. Only the
+    # highest-win records have a realistic chance of qualifying via
+    # tiebreakers. Taken from the games rather than this batch's combos,
+    # which may hold only lower records.
+    max_combo_wins = max((w + l + t for _, w, l, t in team_record_combos), default=0)
 
     for team_outcomes, wins, losses, ties in team_record_combos:
         used_full_tiebreakers = False
@@ -770,6 +836,23 @@ def _process_team_record_batch(args: tuple) -> list[dict[str, Any]]:
                 clinches_regardless = (len(qualifying) == total_universes)
             used_full_tiebreakers = True
 
+        # Sampling (or enumerating only the relevant games) can't show that
+        # the team qualifies whatever happens, so the claim needs a proof:
+        # then the only scenario is the own results that matter. If none do,
+        # the whole record clinches regardless.
+        record = (wins, losses, ties)
+        own_scenario: ClinchingScenario | None = None
+        if clinches_regardless:
+            clinches_regardless = False
+            kept = get_prover(record).minimal_guarantee([], team_outcomes)
+            if kept == []:
+                clinches_regardless = True
+            elif kept is not None:
+                own_scenario = _extract_minimal_scenarios(
+                    team, fixed_games, team_outcomes, [], [[]], get_prover(record),
+                    known.setdefault(record, []),
+                )[0]
+
         # Checked after the verification above, which can rule out every universe
         if not qualifying:
             results.append({
@@ -794,15 +877,13 @@ def _process_team_record_batch(args: tuple) -> list[dict[str, Any]]:
             })
             continue
 
-        scenarios = _extract_minimal_scenarios(
-            team, fixed_games, team_outcomes, other_games, qualifying,
-            use_full_tiebreakers=used_full_tiebreakers,
-        )
-
-        # Filter out 0-condition scenarios — they are artifacts of the
-        # minimality check (no single flip matters, but multi-flip can).
-        # A true "clinches regardless" is handled above.
-        scenarios = [s for s in scenarios if s.num_conditions > 0]
+        if own_scenario is not None:
+            scenarios = [own_scenario]
+        else:
+            scenarios = _extract_minimal_scenarios(
+                team, fixed_games, team_outcomes, other_games, qualifying,
+                get_prover(record), known.setdefault(record, []),
+            )
 
         results.append({
             "wins": wins, "losses": losses, "ties": ties,
@@ -911,38 +992,40 @@ def compute_clinching_scenarios(
     # Determine workers
     if num_workers is None:
         num_workers = os.cpu_count() or 1
-    num_workers = min(num_workers, len(team_record_combos))
+
+    # All combos of a record go to the same worker, which proves them with
+    # one ScenarioProver and reuses their scenarios across them. Records are
+    # handed out largest first to the least loaded worker.
+    by_record: dict[tuple[int, int, int], list[Any]] = {}
+    for combo in team_record_combos:
+        by_record.setdefault(combo[1:], []).append(combo)
+    num_workers = max(1, min(num_workers, len(by_record)))
+    batches_combos: list[list[Any]] = [[] for _ in range(num_workers)]
+    for combos in sorted(by_record.values(), key=len, reverse=True):
+        min(batches_combos, key=len).extend(combos)
 
     # Pass all_games to the worker (compute_standings needs game_id lookup for
     # all games; simulated_outcomes override results for post-cutoff games).
-    if num_workers <= 1 or len(team_record_combos) <= 1:
-        raw_results = _process_team_record_batch(
-            (team, all_games, team_record_combos, other_games, use_sampling, strengths, samples, playoff_probability, sampling_noise, sampling_tie_probability)
-        )
+    def batch_args(batch: list[Any]) -> tuple:
+        return (team, all_games, batch, other_games, use_sampling, strengths, samples, playoff_probability, sampling_noise, sampling_tie_probability, cutoff_week)
+
+    if num_workers == 1:
+        raw_results = _process_team_record_batch(batch_args(team_record_combos))
     else:
-        batch_size = max(1, len(team_record_combos) // num_workers)
-        batches = []
-        for i in range(0, len(team_record_combos), batch_size):
-            batch = team_record_combos[i:i + batch_size]
-            batches.append((team, all_games, batch, other_games, use_sampling, strengths, samples, playoff_probability, sampling_noise, sampling_tie_probability))
-
         with Pool(processes=num_workers) as pool:
-            batch_results = pool.map(_process_team_record_batch, batches)
+            batch_results = pool.map(
+                _process_team_record_batch, [batch_args(b) for b in batches_combos],
+            )
+        raw_results = [r for batch in batch_results for r in batch]
 
-        raw_results = []
-        for batch in batch_results:
-            raw_results.extend(batch)
-
-    # Build RecordGroup objects, grouping by (wins, losses, ties)
-    # Track per-record: does EVERY combo clinch regardless, or just some?
+    # Build RecordGroup objects, grouping by (wins, losses, ties). Every
+    # scenario was proven for its whole record, so they can simply be pooled;
+    # a clinch regardless (no condition at all) from any combo holds for all.
     record_map: dict[tuple[int, int, int], RecordGroup] = {}
-    record_clinch_all: dict[tuple[int, int, int], bool] = {}  # all combos clinch?
-    record_clinch_any: dict[tuple[int, int, int], bool] = {}  # at least one clinches?
-    record_combo_count: dict[tuple[int, int, int], int] = {}
+    record_clinches: dict[tuple[int, int, int], bool] = {}
 
     for result in raw_results:
         key = (result["wins"], result["losses"], result["ties"])
-        record_combo_count[key] = record_combo_count.get(key, 0) + 1
 
         if key not in record_map:
             team_game_conditions = []
@@ -965,36 +1048,22 @@ def compute_clinching_scenarios(
                 losses=result["losses"],
                 ties=result["ties"],
                 team_games=team_game_conditions,
-                scenarios=list(result["scenarios"]),
-                no_path=result["no_path"],
+                no_path=True,
             )
-            record_clinch_all[key] = result.get("clinches_regardless", False)
-            record_clinch_any[key] = result.get("clinches_regardless", False)
-        else:
-            existing = record_map[key]
-            # Track clinch status across combos
-            if result.get("clinches_regardless", False):
-                record_clinch_any[key] = True
-            else:
-                record_clinch_all[key] = False
+            record_clinches[key] = False
 
-            if not result["no_path"]:
-                existing.no_path = False
-                existing_fps = {
-                    frozenset(
-                        (c.game_id, 2 if c.is_tie else (0 if c.required_winner == c.home_team else 1))
-                        for c in s.conditions
-                    )
-                    for s in existing.scenarios
-                }
-                for scenario in result["scenarios"]:
-                    fp = frozenset(
-                        (c.game_id, 2 if c.is_tie else (0 if c.required_winner == c.home_team else 1))
-                        for c in scenario.conditions
-                    )
-                    if fp not in existing_fps:
-                        existing.scenarios.append(scenario)
-                        existing_fps.add(fp)
+        existing = record_map[key]
+        record_clinches[key] |= result.get("clinches_regardless", False) or any(
+            s.num_conditions == 0 for s in result["scenarios"]
+        )
+        if not result["no_path"]:
+            existing.no_path = False
+            existing_fps = {_scenario_fingerprint(s) for s in existing.scenarios}
+            for scenario in result["scenarios"]:
+                fp = _scenario_fingerprint(scenario)
+                if fp not in existing_fps:
+                    existing.scenarios.append(scenario)
+                    existing_fps.add(fp)
 
     record_groups = sorted(
         record_map.values(),
@@ -1003,15 +1072,11 @@ def compute_clinching_scenarios(
 
     for rg in record_groups:
         key = (rg.wins, rg.losses, rg.ties)
-        rg.scenarios.sort(key=lambda s: s.num_conditions)
-
-        # Only show "clinches regardless" if ALL game-level combos for this
-        # record clinch. If only some do, keep the conditional scenarios.
-        if record_clinch_all.get(key, False):
+        if record_clinches[key]:
+            rg.no_path = False
             rg.scenarios = [ClinchingScenario(conditions=[], num_conditions=0)]
         else:
-            # Remove any 0-condition artifacts
-            rg.scenarios = [s for s in rg.scenarios if s.num_conditions > 0]
+            rg.scenarios.sort(key=lambda s: s.num_conditions)
             # Remove scenarios that are strict supersets of simpler ones.
             # If scenario A's conditions are a subset of scenario B's,
             # then B is redundant (A already guarantees the outcome).

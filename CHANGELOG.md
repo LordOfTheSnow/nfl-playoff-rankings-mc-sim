@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.7] - 2026-12-21
+
+### Fixed
+- **Clinching scenarios that did not guarantee a playoff spot**: every scenario is now proven to put the team in the playoffs whatever happens in the games it does not name. Previously a scenario could leave out results that only matter together, such as a rival winning all its remaining games. For example, the Colts (2026, after week 14) were shown "Steelers lose out, Jaguars beat the Texans", but would still miss the playoffs if the Raiders won out. "Clinches regardless" now also needs a proof, not only every sampled season qualifying. Where no set of results can be proven, the record reads "Possible, but not guaranteed — no proven set of results found", with a tooltip explaining why. The description above the button no longer promises "all" combinations. Long shots with many distinct paths now show a selection of them
+- **Clinching scenarios that only held for one way of reaching a record**: a scenario listed under e.g. "Finish 3-1" now holds whichever game the team loses, or names the team's own result it needs (shown first, as a filled tag; for example "Patriots beat Chiefs"). Previously a scenario found for one particular loss was shown for the whole record, so it could fail if the team lost a different game
+
 ## [1.5.6] - 2026-12-20
 
 ### Fixed
@@ -558,7 +564,8 @@ Full "Modernist" redesign of every page (flat red-on-white style, Bootstrap remo
 - Property-based test strategies using Hypothesis
 - 104 unit/integration tests passing
 
-[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.6...HEAD
+[Unreleased]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.7...HEAD
+[1.5.7]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.6...v1.5.7
 [1.5.6]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.5...v1.5.6
 [1.5.5]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.4...v1.5.5
 [1.5.4]: https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/compare/v1.5.3...v1.5.4

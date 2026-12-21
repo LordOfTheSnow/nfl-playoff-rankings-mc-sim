@@ -357,6 +357,12 @@ body {
     font-style: italic;
 }
 
+/* Clinching scenarios: a tie the team itself needs is filled, like its wins. */
+.mdn-tag-tie.mdn-tag-own {
+    background: var(--mdn-neutral-300);
+    color: var(--mdn-text);
+}
+
 /* Voided game (postponed/cancelled, no result) — struck-through text reads
    as "doesn't count", distinct from Loss's solid mdn-tag-elim treatment. */
 .mdn-tag-void {

@@ -5,7 +5,7 @@
 [![Docker Image](https://img.shields.io/badge/ghcr.io-nfl--playoff--rankings--mc--sim-blue?logo=docker)](https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/pkgs/container/nfl-playoff-rankings-mc-sim)
 [![Build Status](https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/LordOfTheSnow/nfl-playoff-rankings-mc-sim/actions/workflows/docker-publish.yml)
 
-**v1.5.6**
+**v1.5.7**
 
 A browser application that predicts NFL playoff probabilities using Monte Carlo simulation. It fetches real game data from ESPN's public API, computes strength-of-schedule-weighted team ratings, simulates remaining games, applies official NFL tiebreaker rules, and presents probability distributions through an interactive browser UI.
 
@@ -18,7 +18,7 @@ A browser application that predicts NFL playoff probabilities using Monte Carlo 
 - Iterative team strength ratings with Bayesian dampening
 - Full NFL tiebreaker implementation (head-to-head, division/conference record, strength of victory/schedule, point-based steps) with proper step labeling in standings display
 - Simulation results: playoff probabilities, seeding matrix, top scenarios
-- Clinching scenarios solver: find all game-outcome combinations that guarantee a playoff spot (available once 4 weeks remain before the season ends — week 14 for an 18-week season)
+- Clinching scenarios solver: find game-outcome combinations that provably guarantee a playoff spot (available once 4 weeks remain before the season ends — week 14 for an 18-week season)
 - CP-SAT constraint solver for mathematical clinching/elimination detection using Google OR-Tools (provably correct, available from week 1)
 - Wild Card Round view: top-7 seeds per conference as 2v7/3v6/4v5 matchups, the #1 seed's first-round bye, and an "In the Hunt" list for teams below seed 7 still alive — from either Actual standings or Simulated (most-likely) seeding, with per-team last-5 game log, current streak, and strength rating
 - Handles seasons of different lengths (pre-2021: 16 games/17 weeks; 2021+: 17 games/18 weeks) throughout — season shape is derived from the loaded schedule rather than hardcoded, so standings, simulation, schedule grid, and clinching all stay correct for any season year
